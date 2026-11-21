@@ -14,6 +14,7 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -286,9 +287,24 @@ def _is_running(pid: int, is_pgid: bool) -> bool:
     A terminated-but-unreaped process (zombie, state ``Z``) counts as
     dead: it is no longer executing, which is what callers care about.
     ``os.kill(pid, 0)`` cannot make this distinction — it reports zombies
-    as alive — so we read ``/proc`` directly.  For a process group
+    as alive. Use ``/proc`` on Linux and psutil on macOS. For a group
     (``is_pgid``), returns True if any group member is still live.
     """
+    if sys.platform == "darwin":
+        import psutil
+        try:
+            if not is_pgid:
+                return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+            for process in psutil.process_iter(["pid", "status"]):
+                try:
+                    if (process.info["status"] != psutil.STATUS_ZOMBIE
+                            and os.getpgid(process.pid) == pid):
+                        return True
+                except (psutil.NoSuchProcess, OSError):
+                    continue
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+        return False
     if is_pgid:
         try:
             entries = os.listdir("/proc")
