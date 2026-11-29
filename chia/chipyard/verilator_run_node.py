@@ -273,8 +273,16 @@ class VerilatorRunNode:
         aws_session_token: str = "",
         aws_region: str = "",
         keep_waveform: bool = False,
+        out_tail_bytes: int | None = None,
     ) -> RunResult:
         """Run the simulator and pipe stderr through spike-dasm.
+
+        ``out_tail_bytes``: when set, stderr is NOT piped through spike-dasm
+        and not written in full; a reader thread drains it and keeps only the
+        last ``out_tail_bytes`` bytes, which become ``RunResult.out``.  For
+        long runs whose commit log is not needed but whose end-of-run
+        console blocks are (e.g. the BOOM TMA counter dump printed at
+        ROI_END): no multi-GB ``.out`` on the worker disk, no dasm cost.
 
         Both `run` and `run_metasim` delegate here after building their
         respective argv lists.  The caller supplies everything up to (but
@@ -307,11 +315,31 @@ class VerilatorRunNode:
             env=self._env(),
         )
 
-        dasm_proc = subprocess.Popen(
-            ["spike-dasm"],
-            stdin=sim_proc.stderr,
-            stdout=outfile,
-        )
+        dasm_proc = None
+        tail_thread = None
+        tail_buf: list[bytes] = [b""]
+        if out_tail_bytes is None:
+            dasm_proc = subprocess.Popen(
+                ["spike-dasm"],
+                stdin=sim_proc.stderr,
+                stdout=outfile,
+            )
+        else:
+            import threading
+
+            def _drain(stream, keep: int) -> None:
+                buf = b""
+                while True:
+                    chunk = stream.read(1 << 20)
+                    if not chunk:
+                        break
+                    buf = (buf + chunk)[-keep:]
+                tail_buf[0] = buf
+
+            tail_thread = threading.Thread(
+                target=_drain, args=(sim_proc.stderr, max(1, out_tail_bytes)),
+                daemon=True)
+            tail_thread.start()
 
         try:
             sim_proc.wait(timeout=timeout_seconds)
@@ -322,7 +350,11 @@ class VerilatorRunNode:
         finally:
             logfile.close()
 
-        dasm_proc.wait()
+        if dasm_proc is not None:
+            dasm_proc.wait()
+        if tail_thread is not None:
+            tail_thread.join()
+            outfile.write(tail_buf[0])
         outfile.close()
 
         # Optionally upload .vcd / .out / .log to S3 BEFORE we wipe task_dir.
@@ -426,6 +458,7 @@ class VerilatorRunNode:
         aws_session_token: str = "",
         aws_region: str = "",
         keep_waveform: bool = False,
+        out_tail_bytes: int | None = None,
     ) -> RunResult:
         """Run one test ELF on the prebuilt Chipyard Verilator simulator.
 
@@ -463,6 +496,10 @@ class VerilatorRunNode:
                 Requires the simulator to have been built with
                 ``target=VERILATOR_DEBUG``. Auto-enabled if ``wave_windows`` or
                 ``dump_all_waveform`` is set.
+            out_tail_bytes: If set, skip spike-dasm and return only the last
+                N bytes of the simulator's stderr as ``out`` (see
+                :meth:`_execute`).  Use for long runs that need the console
+                blocks printed at the end (TMA counters) but not the trace.
             verbose: If True, append ``+verbose`` (commit-log / verbose sim
                 output).
             cleanup_task_dir: If True (default), delete the per-task directory
@@ -585,6 +622,7 @@ class VerilatorRunNode:
             aws_session_token=aws_session_token,
             aws_region=aws_region,
             keep_waveform=keep_waveform,
+            out_tail_bytes=out_tail_bytes,
         )
 
     def run_metasim(

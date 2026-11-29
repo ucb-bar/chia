@@ -5,7 +5,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
+import tarfile
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -42,12 +44,53 @@ class ClaudeCodeQueryResult(QueryResult):
 
     session_transcript: Optional[bytes] = None
     session_transcript_path: Optional[str] = None
+    # tar.gz of the session's auto-memory directory (``private_config=True``
+    # only): written by :meth:`ClaudeCodeLLM._capture_memory` after a run and
+    # re-seeded into the next run's private config dir by
+    # :meth:`ClaudeCodeLLM._enter_private_config`.
+    memory_archive: Optional[bytes] = None
 
 
 # ``CLIResult`` is the generic alias for any LLM result — kept pointing at
 # ``QueryResult`` for back-compat. Use ``ClaudeCodeQueryResult`` directly when
 # you need to construct or access the session-transcript fields.
 CLIResult = QueryResult
+
+
+# ---------------------------------------------------------------------------
+# Auto-memory archives (private config dir)
+# ---------------------------------------------------------------------------
+
+
+def archive_memory(mem_dir: str) -> bytes:
+    """tar.gz of *mem_dir* (paths relative to it, regular files only)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for root, _dirs, files in os.walk(mem_dir):
+            for name in sorted(files):
+                full = os.path.join(root, name)
+                if os.path.isfile(full) and not os.path.islink(full):
+                    tar.add(full, arcname=os.path.relpath(full, mem_dir))
+    return buf.getvalue()
+
+
+def extract_memory(data: bytes, mem_dir: str) -> None:
+    """Unpack a ``archive_memory`` blob into *mem_dir* (members confined to it)."""
+    os.makedirs(mem_dir, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        for m in tar.getmembers():
+            if not m.isfile():
+                continue
+            rel = os.path.normpath(m.name)
+            if rel.startswith("..") or os.path.isabs(rel):
+                continue
+            dst = os.path.join(mem_dir, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            src = tar.extractfile(m)
+            if src is None:
+                continue
+            with open(dst, "wb") as fh:
+                shutil.copyfileobj(src, fh)
 
 
 # ---------------------------------------------------------------------------
@@ -371,6 +414,9 @@ class ClaudeCodeLLM(LLMCallBase):
         thinking: Optional[str] = "adaptive",
         max_tool_iterations: int = 100,
         dangerously_skip_permissions: bool = True,
+        private_config: bool = False,
+        base_config_dir: Optional[str] = None,
+        memory_archive: Optional[bytes] = None,
         config=UNSET,
     ):
         super().__init__(system_message=system_message,
@@ -435,6 +481,14 @@ class ClaudeCodeLLM(LLMCallBase):
         self._session_transcript: Optional[bytes] = None
         self._session_transcript_path: Optional[str] = None
 
+        # Private config dir (see the "Private config dir + auto-memory"
+        # section): one throwaway CLAUDE_CONFIG_DIR per CLI run, seeded from
+        # ``base_config_dir`` (login/settings only) plus ``memory_archive``.
+        self.private_config = bool(private_config)
+        self.base_config_dir = base_config_dir
+        self._memory_archive: Optional[bytes] = memory_archive
+        self._private_dir: Optional[str] = None
+
         self._log_dir = log_dir
         self._logging_resource = logging_resource
         if log_dir is not None:
@@ -483,6 +537,7 @@ class ClaudeCodeLLM(LLMCallBase):
                 # Paste any carried transcript onto this machine so a --resume
                 # run finds the conversation, regardless of which worker the
                 # previous call landed on. No-op when not resuming.
+                self._enter_private_config()
                 self._restore_transcript()
                 if self.backend == "api":
                     cli = self._run_api(user_message, tools)
@@ -508,6 +563,7 @@ class ClaudeCodeLLM(LLMCallBase):
                 # Read the freshly-written transcript back into memory (and
                 # onto the ClaudeCodeQueryResult) so the caller can resume on another worker.
                 self._capture_transcript(cli)
+                self._capture_memory(cli)
 
                 cli.success = True
                 return cli
@@ -556,7 +612,14 @@ class ClaudeCodeLLM(LLMCallBase):
                     "Unexpected error on attempt %d/%d: %s",
                     attempt + 1, self.retries, exc,
                 )
-        return ClaudeCodeQueryResult(result="", returncode=-1, stderr="", stream_result="", success=False)
+            finally:
+                # Harvest whatever memory the run left and drop the private
+                # config dir -- on success, error and timeout alike, so no
+                # per-session state outlives the call on this machine.
+                self._exit_private_config()
+        failed = ClaudeCodeQueryResult(result="", returncode=-1, stderr="", stream_result="", success=False)
+        failed.memory_archive = self._memory_archive
+        return failed
 
     def _sync_transcript(self, cli: ClaudeCodeQueryResult) -> ClaudeCodeQueryResult:
         """Copy a worker-captured transcript off *cli* onto this instance.
@@ -586,6 +649,8 @@ class ClaudeCodeLLM(LLMCallBase):
             if cli.session_transcript is not None:
                 self._session_transcript = cli.session_transcript
                 self._session_transcript_path = cli.session_transcript_path
+        if getattr(cli, "memory_archive", None) is not None:
+            self._memory_archive = cli.memory_archive
         return cli
 
     def _get_node_id(self) -> str:
@@ -618,6 +683,20 @@ class ClaudeCodeLLM(LLMCallBase):
                 reset_time=reset_time,
                 raw_message=cli.result[:300],
                 exit_code=cli.returncode,
+            )
+
+        # --- 1b. Expired / broken login: the CLI prints this to STDOUT ("Failed to
+        # authenticate: OAuth session expired and could not be refreshed") and exits 1
+        combined_lower = (cli.result + "\n" + cli.stderr).lower()
+        if any(kw in combined_lower for kw in (
+            "failed to authenticate", "oauth session expired", "could not be refreshed",
+            "not logged in", "please run /login", "invalid api key",
+        )):
+            node_id = self._get_node_id()
+            raise AuthenticationError(
+                node_id=node_id,
+                exit_code=cli.returncode,
+                raw_message=(cli.stderr or cli.result)[:300],
             )
 
         # --- 2. Non-zero exit code → classify by stderr ---
@@ -699,6 +778,9 @@ class ClaudeCodeLLM(LLMCallBase):
 
     def _resolve_projects_dir(self) -> str:
         """Directory holding ``<session_id>.jsonl`` on the current machine."""
+        if self._private_dir is not None:
+            # CLAUDE_CONFIG_DIR relocates projects/ wholesale.
+            return os.path.join(self._private_dir, "projects", self._escaped_cwd())
         if self._projects_cwd:
             return self._projects_cwd
         # The CLI escapes every non-alphanumeric char in its CWD to "-".
@@ -746,6 +828,141 @@ class ClaudeCodeLLM(LLMCallBase):
             self._session_transcript_path = path
             cli.session_transcript = data
             cli.session_transcript_path = path
+
+    # ------------------------------------------------------------------
+    # Private config dir + auto-memory (CLI backend)
+    # ------------------------------------------------------------------
+    #
+    # The CLI keeps all per-user state under ``CLAUDE_CONFIG_DIR`` (default
+    # ``~/.claude``): login, settings, ``projects/<escaped-cwd>/`` with the
+    # session transcripts AND the agent's persistent auto-memory
+    # (``.../memory/MEMORY.md`` + topic files, which the agent reads at start
+    # and appends to).  On a worker shared by several campaigns that directory
+    # is a cross-campaign channel: every session can read every other
+    # session's memory, and it survives cluster restarts when ``~/.claude`` is
+    # bind-mounted from the head.
+    #
+    # With ``private_config=True`` each CLI run instead gets a fresh, mode-0700
+    # temp dir as ``CLAUDE_CONFIG_DIR``:
+    #   * seeded from ``base_config_dir`` (default: the real CLAUDE_CONFIG_DIR
+    #     or ``~/.claude``) with symlinks to the login/settings/plugin entries
+    #     only -- ``projects/``, prompt history, shell snapshots and the like
+    #     are never exposed (``_CONFIG_EXCLUDE``); ``.claude.json`` is copied
+    #     with its per-project table stripped;
+    #   * seeded with the caller's ``memory_archive`` (tar.gz of a memory dir)
+    #     at ``projects/<escaped-cwd>/memory/`` so one *campaign* keeps its
+    #     memory across sessions and workers, by carrying it the way the
+    #     session transcript is carried (``cli.memory_archive`` on the result,
+    #     ``_sync_transcript`` on ``get()``, ``memory_archive=`` on the next
+    #     instance);
+    #   * harvested and deleted after the run, success or failure, so nothing
+    #     of the session stays on the worker.  A symlinked file the CLI
+    #     replaced in place (e.g. a refreshed ``.credentials.json``) is copied
+    #     back to the base dir so the login keeps working for later runs.
+
+    _CONFIG_EXCLUDE = frozenset({
+        "projects", "history.jsonl", "sessions", "session-env", "shell-snapshots",
+        "todos", "file-history", "debug", "backups", "cache", "stats-cache.json",
+        "statsig", ".last-cleanup", "memory",
+    })
+
+    def _escaped_cwd(self) -> str:
+        """The CLI's project key: every non-alphanumeric char of the CWD -> '-'."""
+        return re.sub(r"[^a-zA-Z0-9]", "-", os.getcwd())
+
+    def _memory_project_key(self) -> str:
+        """The CLI's auto-memory project key: the git toplevel when the CWD is
+        inside a repository (all worktrees/subdirs share one memory dir),
+        else the CWD itself -- escaped like ``_escaped_cwd``.  Transcripts
+        always use the plain CWD key."""
+        root = os.getcwd()
+        try:
+            out = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root,
+                                 capture_output=True, text=True, timeout=10)
+            if out.returncode == 0 and out.stdout.strip():
+                root = out.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return re.sub(r"[^a-zA-Z0-9]", "-", root)
+
+    def _private_memory_dir(self) -> Optional[str]:
+        if self._private_dir is None:
+            return None
+        return os.path.join(self._private_dir, "projects", self._memory_project_key(), "memory")
+
+    def _enter_private_config(self) -> None:
+        """Create and seed this run's private CLAUDE_CONFIG_DIR (no-op unless enabled)."""
+        if not self.private_config or self.backend != "cli":
+            return
+        self._exit_private_config()   # a failed attempt's dir: harvest + drop
+        base = (self.base_config_dir or os.environ.get("CLAUDE_CONFIG_DIR")
+                or os.path.join(os.path.expanduser("~"), ".claude"))
+        private = tempfile.mkdtemp(prefix="claude-cfg-",
+                                   dir=os.environ.get("CLAUDE_PRIVATE_CONFIG_ROOT") or None)
+        os.chmod(private, 0o700)
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base)):
+                if name in self._CONFIG_EXCLUDE:
+                    continue
+                src, dst = os.path.join(base, name), os.path.join(private, name)
+                if name == ".claude.json":
+                    try:
+                        with open(src) as fh:
+                            state = json.load(fh)
+                        state.pop("projects", None)   # other projects' metadata
+                        with open(dst, "w") as fh:
+                            json.dump(state, fh)
+                        continue
+                    except (OSError, ValueError):
+                        pass
+                os.symlink(src, dst)
+        mem = os.path.join(private, "projects", self._memory_project_key(), "memory")
+        os.makedirs(mem, exist_ok=True)
+        if self._memory_archive:
+            extract_memory(self._memory_archive, mem)
+        self._private_dir = private
+        self.logger.debug("private CLAUDE_CONFIG_DIR %s (base %s, memory %d bytes)",
+                          private, base, len(self._memory_archive or b""))
+
+    def _capture_memory(self, cli: Optional[ClaudeCodeQueryResult] = None) -> None:
+        """Archive the run's memory dir onto this instance (and *cli*)."""
+        mem = self._private_memory_dir()
+        if mem and os.path.isdir(mem):
+            self._memory_archive = archive_memory(mem)
+        if cli is not None:
+            cli.memory_archive = self._memory_archive
+
+    def _exit_private_config(self) -> None:
+        """Harvest memory, write back replaced login files, delete the private dir."""
+        private = self._private_dir
+        if private is None:
+            return
+        try:
+            self._capture_memory()
+            base = (self.base_config_dir or os.environ.get("CLAUDE_CONFIG_DIR")
+                    or os.path.join(os.path.expanduser("~"), ".claude"))
+            for name in os.listdir(private):
+                dst = os.path.join(private, name)
+                src = os.path.join(base, name)
+                # A seeded symlink the CLI replaced by a real file (atomic
+                # rewrite, e.g. a refreshed OAuth token) must reach the base
+                # dir or the next run would start from a stale login.
+                if (name != ".claude.json" and name not in self._CONFIG_EXCLUDE
+                        and os.path.isfile(dst) and not os.path.islink(dst)
+                        and os.path.isfile(src)):
+                    try:
+                        shutil.copyfile(dst, src)
+                    except OSError as exc:
+                        self.logger.warning("could not write %s back to %s: %s", name, base, exc)
+        finally:
+            shutil.rmtree(private, ignore_errors=True)
+            self._private_dir = None
+
+    def _subprocess_env(self) -> dict:
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+        if self._private_dir is not None:
+            env["CLAUDE_CONFIG_DIR"] = self._private_dir
+        return env
 
     # ------------------------------------------------------------------
     # Internals
@@ -825,7 +1042,7 @@ class ClaudeCodeLLM(LLMCallBase):
         """Run claude with simple capture (no event streaming)."""
         cmd = self._build_cmd(tools)
         self.logger.info("Running: %s", " ".join(cmd[:6]) + " ...")
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+        env = self._subprocess_env()
 
         result = subprocess.run(
             cmd,
@@ -880,7 +1097,7 @@ class ClaudeCodeLLM(LLMCallBase):
         """
         cmd = self._build_cmd(tools)
         self.logger.info("Running: %s", " ".join(cmd[:6]) + " ...")
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+        env = self._subprocess_env()
 
         result_text_parts: list[str] = []
         stderr_parts: list[str] = []

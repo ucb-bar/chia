@@ -137,6 +137,8 @@ def _install_fake_subprocess(monkeypatch, *, run_stdout, export_obj,
         sub = cmd[1] if len(cmd) > 1 else ""
         rec = {"cmd": cmd, "sub": sub, "stdin": kwargs.get("stdin"),
                "stdout": kwargs.get("stdout")}
+        if hasattr(rec["stdin"], "read"):
+            rec["stdin_text"] = rec["stdin"].read()
         env = kwargs.get("env") or {}
         if sub == "run":
             cfg_path = env.get("OPENCODE_CONFIG")
@@ -213,7 +215,7 @@ def test_no_model_logs_informative_message(caplog):
 def test_no_model_omits_model_flag():
     cmd = OpenCodeLLM()._build_run_cmd("hi")
     assert "--model" not in cmd
-    assert cmd[-1] == "hi"
+    assert "hi" not in cmd  # message goes to stdin
 
 
 def test_experimental_warning(caplog):
@@ -285,7 +287,7 @@ def test_build_run_cmd_flags():
     assert "--dangerously-skip-permissions" in cmd
     assert cmd[cmd.index("--model") + 1] == "anthropic/claude-sonnet-4-6"
     assert cmd[cmd.index("--dir") + 1] == "/tmp/x"
-    assert cmd[-1] == "hello world"  # message is the trailing positional
+    assert "hello world" not in cmd  # the message rides on stdin, never argv (128 KiB cap)
 
 
 def test_parse_session_id_from_json():
@@ -598,6 +600,8 @@ def test_capture_redirects_stdout_to_file(monkeypatch):
         seen["has_file"] = hasattr(out, "write")
         seen["capture_output"] = kwargs.get("capture_output")
         seen["stdin"] = kwargs.get("stdin")
+        # Read it HERE: _capture closes the handle after the call.
+        seen["stdin_text"] = seen["stdin"].read() if hasattr(seen["stdin"], "read") else None
         if hasattr(out, "write"):
             out.write(big)
         return SimpleNamespace(returncode=0, stdout=None, stderr="")
@@ -607,8 +611,8 @@ def test_capture_redirects_stdout_to_file(monkeypatch):
 
     assert seen["has_file"] is True                      # wrote to a file...
     assert seen.get("capture_output") in (None, False)   # ...not a pipe
-    import subprocess as _sp
-    assert seen["stdin"] == _sp.DEVNULL
+    # No stdin_text (export): stdin is a closed-at-EOF /dev/null handle, never a pipe.
+    assert seen["stdin_text"] == ""
     assert res.stdout == big and len(res.stdout) > 65536  # full payload, untruncated
 
 
@@ -660,9 +664,8 @@ def test_prompt_run_then_export_success(monkeypatch):
     run_call = capture["calls"][0]
     assert run_call["config"]["agent"]["chia"]["prompt"] == "be terse"
     assert run_call["disable_project"] == "1"
-    # stdin must be closed or `run` hangs on the pipe.
-    import subprocess as _sp
-    assert run_call["stdin"] == _sp.DEVNULL
+    # The message arrives on stdin as a file that hits EOF (a pipe would hang `run`).
+    assert run_call["stdin_text"] == "Reply with PONG"
 
     # metadata surfaced
     assert llm._last_metadata["output_tokens"] == 6
@@ -1117,3 +1120,113 @@ def test_live_remote_opencode_skip_permissions_and_block(remote_prompt):
     cli = remote_prompt(llm, "Reply with exactly: PONG", "opencode_creds")
     assert cli.success is True
     assert "PONG" in cli.result.upper()
+
+
+# ---------------------------------------------------------------------------
+# Session resume (resume_session=True): the export rides on the result; the
+# next call imports it and continues the session with --session
+# ---------------------------------------------------------------------------
+
+
+def _install_fake_subprocess_with_import(monkeypatch, *, run_stdout, export_obj, capture,
+                                         import_stdout="Imported session: ses_test123\n",
+                                         import_rc=0):
+    """Like ``_install_fake_subprocess`` but also answers ``opencode import``
+    (recording the bytes handed to it)."""
+    def fake_run(cmd, **kwargs):
+        sub = cmd[1] if len(cmd) > 1 else ""
+        rec = {"cmd": cmd, "sub": sub}
+        if sub == "import":
+            with open(cmd[2], "rb") as f:
+                rec["imported"] = f.read()
+            payload, rc, err = import_stdout, import_rc, ""
+        elif sub == "run":
+            payload, rc, err = run_stdout, 0, ""
+        elif sub == "export":
+            payload, rc, err = json.dumps(export_obj), 0, ""
+        else:
+            payload, rc, err = "", 0, ""
+        capture["calls"].append(rec)
+        out = kwargs.get("stdout")
+        if hasattr(out, "write"):
+            out.write(payload)
+            return SimpleNamespace(returncode=rc, stdout=None, stderr=err)
+        return SimpleNamespace(returncode=rc, stdout=payload, stderr=err)
+
+    monkeypatch.setattr(oc_mod.subprocess, "run", fake_run)
+
+
+def test_resume_first_call_creates_session_and_carries_transcript(monkeypatch):
+    llm = OpenCodeLLM(model="anthropic/claude-sonnet-4-6", resume_session=True)
+    cap = {"calls": []}
+    _install_fake_subprocess_with_import(
+        monkeypatch, run_stdout=_step_start("ses_test123"), export_obj=_export_obj(), capture=cap)
+    cli = llm.prompt("hi", tools=[])
+    assert cli.success and cli.session_id == "ses_test123"
+    assert json.loads(cli.session_transcript) == _export_obj()
+    # A fresh session: no import, and no --session on the run.
+    assert [c["sub"] for c in cap["calls"]] == ["run", "export"]
+    assert "--session" not in cap["calls"][0]["cmd"]
+
+
+def test_resume_followup_imports_and_continues_session(monkeypatch):
+    first = OpenCodeLLM(model="anthropic/claude-sonnet-4-6", resume_session=True)
+    cap = {"calls": []}
+    _install_fake_subprocess_with_import(
+        monkeypatch, run_stdout=_step_start("ses_test123"), export_obj=_export_obj(), capture=cap)
+    cli = first.prompt("hi", tools=[])
+    first._sync_transcript(cli)          # what get() runs on the driver
+    assert first._session_id == "ses_test123" and first._call_counter == 1
+
+    # A fresh instance (e.g. a later driver call) given only the transcript resumes it.
+    second = OpenCodeLLM(model="anthropic/claude-sonnet-4-6", resume_session=True)
+    second._session_transcript = cli.session_transcript
+    cap["calls"].clear()
+    cli2 = second.prompt("and now?", tools=[])
+    assert [c["sub"] for c in cap["calls"]] == ["import", "run", "export"]
+    assert cap["calls"][0]["imported"] == cli.session_transcript
+    run_cmd = cap["calls"][1]["cmd"]
+    assert run_cmd[run_cmd.index("--session") + 1] == "ses_test123"
+    assert second._session_id == "ses_test123"
+    assert cli2.success and cli2.session_transcript is not None
+
+
+def test_resume_import_failure_never_runs_without_the_session(monkeypatch):
+    llm = OpenCodeLLM(model="anthropic/claude-sonnet-4-6", resume_session=True, retries=1)
+    llm._session_transcript = json.dumps(_export_obj()).encode()
+    cap = {"calls": []}
+    _install_fake_subprocess_with_import(
+        monkeypatch, run_stdout=_step_start(), export_obj=_export_obj(), capture=cap,
+        import_stdout="", import_rc=1)
+    cli = llm.prompt("hi", tools=[])
+    assert not cli.success
+    assert [c["sub"] for c in cap["calls"]] == ["import"]
+
+
+def test_no_resume_carries_no_transcript(monkeypatch):
+    llm = OpenCodeLLM(model="anthropic/claude-sonnet-4-6")
+    cap = {"calls": []}
+    _install_fake_subprocess_with_import(
+        monkeypatch, run_stdout=_step_start(), export_obj=_export_obj(), capture=cap)
+    cli = llm.prompt("hi", tools=[])
+    assert cli.success and cli.session_transcript is None
+    assert [c["sub"] for c in cap["calls"]] == ["run", "export"]
+    # The tracking wrapper keeps the ChiaFunction surface on both access paths.
+    assert hasattr(OpenCodeLLM.prompt, "chia_remote") and hasattr(llm.prompt, "chia_remote")
+
+
+def test_message_travels_on_stdin_even_past_argv_limit(monkeypatch):
+    """A 300 KiB prompt (far past Linux's 128 KiB per-argument cap, which made
+    `opencode run <msg>` die with [Errno 7] Argument list too long on 2026-10-21)
+    must reach opencode intact on stdin and never appear in argv."""
+    llm = OpenCodeLLM(model="anthropic/claude-sonnet-4-6")
+    cap = {"calls": []}
+    _install_fake_subprocess(monkeypatch, run_stdout=_step_start("ses_big"),
+                             export_obj=_export_obj(), capture=cap)
+    msg = "Align this:\n" + ("x" * 300_000)
+    cli = llm.prompt(msg, tools=[])
+    assert cli.success
+    run_call = cap["calls"][0]
+    assert run_call["sub"] == "run"
+    assert run_call["stdin_text"] == msg
+    assert all(len(a) < 1000 for a in run_call["cmd"])

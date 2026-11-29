@@ -1023,3 +1023,153 @@ def test_live_remote_cli_dangerously_skip_permissions(remote_prompt):
     cli = remote_prompt(llm, "Reply with exactly the word: PONG", "claude_creds")
     assert cli.success, cli.stderr
     assert "PONG" in cli.result.upper()
+
+
+# ---------------------------------------------------------------------------
+# Private config dir + auto-memory (private_config=True)
+# ---------------------------------------------------------------------------
+
+import io as _io
+import subprocess
+import json
+import tarfile as _tarfile
+
+
+def _mem_archive(files: dict) -> bytes:
+    buf = _io.BytesIO()
+    with _tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, text in files.items():
+            data = text.encode()
+            info = _tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, _io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _mem_files(data: bytes) -> dict:
+    with _tarfile.open(fileobj=_io.BytesIO(data), mode="r:gz") as tar:
+        return {m.name: tar.extractfile(m).read().decode() for m in tar.getmembers() if m.isfile()}
+
+
+def _base_config(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / ".credentials.json").write_text('{"tok": "a"}')
+    (base / "settings.json").write_text('{"theme": "dark"}')
+    (base / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True,
+                                                   "projects": {"/other": {"lastSessionId": "x"}}}))
+    (base / "history.jsonl").write_text("other campaign prompts\n")
+    (base / "projects" / "-other-campaign" / "memory").mkdir(parents=True)
+    (base / "projects" / "-other-campaign" / "memory" / "MEMORY.md").write_text("- other\n")
+    (base / "plugins").mkdir()
+    return base
+
+
+def test_private_config_off_by_default_keeps_env_untouched(monkeypatch):
+    llm = ClaudeCodeLLM(backend="cli")
+    assert llm.private_config is False
+    llm._enter_private_config()
+    assert llm._private_dir is None
+    assert "CLAUDE_CONFIG_DIR" not in llm._subprocess_env() or \
+        llm._subprocess_env()["CLAUDE_CONFIG_DIR"] == os.environ.get("CLAUDE_CONFIG_DIR")
+
+
+def test_private_config_seeds_login_only_and_hides_other_projects(tmp_path, monkeypatch):
+    base = _base_config(tmp_path)
+    monkeypatch.setenv("CLAUDE_PRIVATE_CONFIG_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    llm = ClaudeCodeLLM(backend="cli", resume_session=True, projects_cwd=None,
+                        private_config=True, base_config_dir=str(base))
+    llm._enter_private_config()
+    private = llm._private_dir
+    assert private and private.startswith(str(tmp_path))
+    assert oct(os.stat(private).st_mode & 0o777) == "0o700"
+    # login/settings/plugins are symlinked to the shared files
+    assert os.path.islink(os.path.join(private, ".credentials.json"))
+    assert os.path.islink(os.path.join(private, "settings.json"))
+    assert os.path.islink(os.path.join(private, "plugins"))
+    # other projects' memory, transcripts and prompt history are NOT exposed
+    assert not os.path.exists(os.path.join(private, "history.jsonl"))
+    assert not os.path.exists(os.path.join(private, "projects", "-other-campaign"))
+    # .claude.json is a stripped copy, not a link
+    cj = os.path.join(private, ".claude.json")
+    assert os.path.isfile(cj) and not os.path.islink(cj)
+    state = json.load(open(cj))
+    assert state["hasCompletedOnboarding"] is True and "projects" not in state
+    # the CLI is pointed at it, and transcripts resolve under it
+    assert llm._subprocess_env()["CLAUDE_CONFIG_DIR"] == private
+    assert llm._resolve_projects_dir() == os.path.join(private, "projects", llm._escaped_cwd())
+    assert llm._transcript_path().startswith(private)
+    llm._exit_private_config()
+    assert llm._private_dir is None and not os.path.exists(private)
+
+
+def test_private_config_memory_round_trip_and_cleanup(tmp_path, monkeypatch):
+    base = _base_config(tmp_path)
+    monkeypatch.setenv("CLAUDE_PRIVATE_CONFIG_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    seed = _mem_archive({"MEMORY.md": "- [a](a.md)\n", "a.md": "fact a\n"})
+    llm = ClaudeCodeLLM(backend="cli", private_config=True, base_config_dir=str(base),
+                        memory_archive=seed)
+    llm._enter_private_config()
+    mem = llm._private_memory_dir()
+    assert open(os.path.join(mem, "a.md")).read() == "fact a\n"
+    # the agent appends to its memory during the run
+    with open(os.path.join(mem, "MEMORY.md"), "a") as fh:
+        fh.write("- [b](b.md)\n")
+    open(os.path.join(mem, "b.md"), "w").write("fact b\n")
+    cli = ClaudeCodeQueryResult(result="", returncode=0, stderr="", stream_result="")
+    llm._capture_memory(cli)
+    llm._exit_private_config()
+    files = _mem_files(cli.memory_archive)
+    assert files == {"MEMORY.md": "- [a](a.md)\n- [b](b.md)\n", "a.md": "fact a\n", "b.md": "fact b\n"}
+    assert _mem_files(llm._memory_archive) == files
+    # nothing of the session is left behind, and the shared base is untouched
+    assert not [d for d in os.listdir(tmp_path) if d.startswith("claude-cfg-")]
+    assert sorted(os.listdir(base / "projects")) == ["-other-campaign"]
+    # a fresh instance seeded from the result continues with the same memory
+    nxt = ClaudeCodeLLM(backend="cli", private_config=True, base_config_dir=str(base))
+    nxt._sync_transcript(cli)
+    nxt._enter_private_config()
+    assert open(os.path.join(nxt._private_memory_dir(), "b.md")).read() == "fact b\n"
+    nxt._exit_private_config()
+
+
+def test_private_config_writes_back_replaced_credentials(tmp_path, monkeypatch):
+    base = _base_config(tmp_path)
+    monkeypatch.setenv("CLAUDE_PRIVATE_CONFIG_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    llm = ClaudeCodeLLM(backend="cli", private_config=True, base_config_dir=str(base))
+    llm._enter_private_config()
+    cred = os.path.join(llm._private_dir, ".credentials.json")
+    # the CLI refreshes the token with an atomic replace (symlink -> real file)
+    os.unlink(cred)
+    open(cred, "w").write('{"tok": "refreshed"}')
+    llm._exit_private_config()
+    assert (base / ".credentials.json").read_text() == '{"tok": "refreshed"}'
+
+
+def test_private_config_prompt_cleans_up_on_failure(tmp_path, monkeypatch):
+    base = _base_config(tmp_path)
+    monkeypatch.setenv("CLAUDE_PRIVATE_CONFIG_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    llm = ClaudeCodeLLM(backend="cli", private_config=True, base_config_dir=str(base),
+                        retries=1, log_stream=False)
+    seen = {}
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kw):
+        if cmd[0] == "git":          # the memory project-key lookup
+            return real_run(cmd, **kw)
+        seen["env"] = kw["env"]
+        # the run leaves memory behind, then fails
+        mem = llm._private_memory_dir()
+        open(os.path.join(mem, "MEMORY.md"), "w").write("- learned\n")
+        raise subprocess.TimeoutExpired(cmd, 1)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    out = llm.prompt("hi")
+    assert out.success is False
+    assert seen["env"]["CLAUDE_CONFIG_DIR"].startswith(str(tmp_path))
+    assert not os.path.exists(seen["env"]["CLAUDE_CONFIG_DIR"])
+    assert _mem_files(out.memory_archive) == {"MEMORY.md": "- learned\n"}
