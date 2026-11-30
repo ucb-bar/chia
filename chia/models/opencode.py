@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 import ray
 
-from chia.base.ChiaFunction import ChiaFunction
+from chia.base.ChiaFunction import ChiaFunction, ObjectRefCallback
 from chia.base.chia_log import chia_log
 from chia.base.llm_call import QueryResult, LLMCallBase
 
@@ -312,10 +312,80 @@ class OpenCodeQueryResult(QueryResult):
     ``output_tokens``, ``reasoning_tokens``, ``cache_read``, ``cache_write``,
     ``cost_usd`` (from opencode's model price table) and ``num_turns``.
     ``session_id`` is opencode's id for the session the run created.
+
+    ``session_transcript`` (``resume_session=True`` only) is the raw ``opencode
+    export`` JSON of the session after this call, so the caller can continue the
+    conversation from another worker (see :class:`OpenCodeLLM`); it is the
+    same field :class:`~chia.models.claude.ClaudeCodeQueryResult` carries.
+    ``session_transcript_path`` is kept for parity and is always ``None``.
     """
 
     usage: Optional[dict] = None
     session_id: Optional[str] = None
+    session_transcript: Optional[bytes] = None
+    session_transcript_path: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Session-tracking decorator (same shape as chia.models.claude._session_tracked;
+# kept local so this module stands alone)
+# ---------------------------------------------------------------------------
+
+
+def _session_tracked(chia_fn):
+    """Stack ABOVE ``@ChiaFunction`` on ``prompt`` to auto-attach session sync.
+
+    Remote dispatch still targets the inner ``@ChiaFunction`` (the CLI runs on a
+    worker). This outer layer only changes what ``chia_remote`` *returns*: when
+    the instance tracks its session (``resume_session=True``) it wraps the
+    ObjectRef in an :class:`ObjectRefCallback` carrying ``_sync_transcript``, so
+    ``get(ref)`` harvests the session id + transcript onto the instance with no
+    explicit ``callback=``. Otherwise it returns the plain ObjectRef unchanged.
+    """
+
+    def _wrap(instance, ref):
+        if instance._resume_session:
+            return ObjectRefCallback(ref, instance._sync_transcript)
+        return ref
+
+    class _TrackedHandle:
+        def __init__(self, inner_handle, instance):
+            self._inner = inner_handle
+            self._instance = instance
+
+        def chia_remote(self, *args, **kwargs):
+            return _wrap(self._instance, self._inner.chia_remote(*args, **kwargs))
+
+        def remote(self, *args, **kwargs):
+            return self.chia_remote(*args, **kwargs)
+
+    class _BoundTracked:
+        def __init__(self, instance):
+            self._instance = instance
+
+        def __call__(self, *args, **kwargs):
+            # Local, in-process call: prompt() runs here and updates self directly.
+            return chia_fn(self._instance, *args, **kwargs)
+
+        def chia_remote(self, *args, **kwargs):
+            return _wrap(self._instance, chia_fn.chia_remote(*args, **kwargs))
+
+        def options(self, **opts):
+            return _TrackedHandle(chia_fn.options(**opts), self._instance)
+
+        def __getattr__(self, name):
+            return getattr(chia_fn, name)
+
+    class _TrackedDescriptor:
+        def __get__(self, obj, objtype=None):
+            if obj is None:
+                return chia_fn  # class access -> raw ChiaFunction
+            return _BoundTracked(obj)
+
+        def __getattr__(self, name):
+            return getattr(chia_fn, name)
+
+    return _TrackedDescriptor()
 
 
 class OpenCodeLLM(LLMCallBase):
@@ -325,6 +395,19 @@ class OpenCodeLLM(LLMCallBase):
     its id) then ``opencode export`` (to read the assistant response + usage
     from opencode's local DB). Returns the same :class:`QueryResult` shape as the
     other backends; ``returncode`` is the ``run`` exit code.
+
+    **Session resume across workers** (``resume_session=True``): opencode keeps
+    sessions in a per-machine SQLite DB, and :meth:`prompt` may land on a
+    different worker each call, so the conversation is carried in-process the
+    way :class:`~chia.models.claude.ClaudeCodeLLM` carries its transcript: after
+    every call the session's ``opencode export`` JSON rides back on the result
+    (``session_transcript``) and, via :func:`_session_tracked`, onto this
+    instance on ``get()``; before the next call it is ``opencode import``ed on
+    whichever worker runs it (the import keeps the session id; verified on
+    opencode 1.18.34) and the run continues it with ``--session <id>``. Session
+    ids are minted by opencode on the first run, so unlike claude the caller
+    never picks one; set ``_session_transcript`` on a fresh instance to resume a
+    conversation some other instance started.
     """
 
     # Honors both --dangerously-skip-permissions and a `permission` config block.
@@ -348,10 +431,20 @@ class OpenCodeLLM(LLMCallBase):
         additional_providers: Optional[List[AdditionalModelProvider]] = None,
         dangerously_skip_permissions: bool = True,
         config: Optional[dict] = None,
+        resume_session: bool = False,
     ):
         super().__init__(system_message=system_message,
                          dangerously_skip_permissions=dangerously_skip_permissions,
                          config=config)
+        # Session threading (see class docstring). ``_call_counter`` > 0 means the
+        # next run continues ``_session_id`` (``--session``) instead of starting
+        # a new session; ``_sync_transcript`` / ``_restore_transcript`` advance it.
+        self._resume_session = resume_session
+        self._session_id: Optional[str] = None
+        self._session_transcript: Optional[bytes] = None
+        self._session_transcript_path: Optional[str] = None
+        self._call_counter = 0
+        self._last_export_raw = ""
         self.logging_level = logging_level
         self.logging_name = logging_name
         self.retries = retries
@@ -391,6 +484,7 @@ class OpenCodeLLM(LLMCallBase):
     # Public API
     # ------------------------------------------------------------------
 
+    @_session_tracked
     @ChiaFunction(resources={"opencode_creds": 0.01})
     def prompt(
         self,
@@ -477,6 +571,64 @@ class OpenCodeLLM(LLMCallBase):
                     attempt + 1, self.retries, exc,
                 )
         return OpenCodeQueryResult(result="", returncode=-1, stderr="", stream_result="", success=False)
+
+    def _sync_transcript(self, cli: QueryResult) -> QueryResult:
+        """Copy the worker-captured session id + transcript off *cli* onto this instance.
+
+        When ``resume_session=True``, ``prompt.chia_remote`` returns an
+        :class:`ObjectRefCallback` carrying this method, so ``get(ref)`` runs it
+        automatically. The remote worker's own ``self`` mutations are discarded,
+        so the session must be harvested in the process that calls ``get``; the
+        next dispatch of this instance then continues the session wherever it
+        lands. Guarded so a transcript-less result (error path) doesn't clobber a
+        prior capture. Returns *cli* (a pass-through callback).
+        """
+        if self._resume_session:
+            self._call_counter += 1
+            if getattr(cli, "session_id", None):
+                self._session_id = cli.session_id
+            if getattr(cli, "session_transcript", None):
+                self._session_transcript = cli.session_transcript
+                self._session_transcript_path = cli.session_transcript_path
+        return cli
+
+    def _restore_transcript(self, env: dict) -> None:
+        """``opencode import`` a carried session onto this machine before a resume run.
+
+        No-op unless ``resume_session=True`` and a transcript is held. Importing
+        a session that already exists here (the call landed on the worker that
+        ran it) is harmless. The id printed by ``import`` becomes
+        ``_session_id`` (it matches the transcript's ``info.id``) and the next
+        run is forced into ``--session`` mode.
+
+        Raises :class:`UnknownOpenCodeError` when the import fails: continuing
+        without it would silently start a fresh conversation.
+        """
+        if not self._resume_session or not self._session_transcript:
+            return
+        tmp = tempfile.NamedTemporaryFile(
+            mode="wb", suffix=".json", prefix="opencode_session_", delete=False
+        )
+        tmp.write(self._session_transcript)
+        tmp.close()
+        try:
+            proc = self._capture([self.opencode_bin, "import", tmp.name], env)
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+        m = _SESSION_ID_RE.search(proc.stdout or "")
+        if proc.returncode != 0 or m is None:
+            raise UnknownOpenCodeError(
+                self._get_node_id(), proc.returncode,
+                f"opencode import of the carried session failed: {(proc.stderr or proc.stdout)[:300]}",
+                stderr=proc.stderr,
+            )
+        self._session_id = m.group(0)
+        if self._call_counter == 0:
+            self._call_counter = 1
+        self.logger.info("Resuming opencode session %s (imported)", self._session_id)
 
     def _get_node_id(self) -> str:
         try:
@@ -634,11 +786,17 @@ class OpenCodeLLM(LLMCallBase):
             cmd.append("--dangerously-skip-permissions")
         if self.model:  # omit --model so opencode uses its configured default
             cmd += ["--model", self.model]
+        if self._resume_session and self._session_id and self._call_counter > 0:
+            cmd += ["--session", self._session_id]   # continue the carried session
         if self.work_dir:
             cmd += ["--dir", self.work_dir]
         if self.extra_cli_args:
             cmd += self.extra_cli_args
-        cmd.append(user_message)
+        # The message itself travels on STDIN (see _run_opencode), not as the
+        # positional argument: a single argv element is capped at 128 KiB on
+        # Linux (MAX_ARG_STRLEN), and agentic prompts with tables/history blow
+        # past that ([Errno 7] Argument list too long, 2026-10-21). opencode
+        # reads a non-TTY stdin to EOF as the message (verified 1.18/1.19).
         return cmd
 
     def _run_opencode(
@@ -665,14 +823,15 @@ class OpenCodeLLM(LLMCallBase):
         env["OPENCODE_CONFIG"] = cfg_path
         env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
 
-        run_cmd = self._build_run_cmd(user_message)
-        self.logger.info("Running: %s ...", " ".join(run_cmd[:6]))
-
         try:
+            # Paste a carried session onto this machine so --session can continue it.
+            self._restore_transcript(env)
+            run_cmd = self._build_run_cmd(user_message)
+            self.logger.info("Running: %s ...", " ".join(run_cmd[:6]))
             # Capture via a file, not a pipe: a large run stream would otherwise
             # be truncated at 64 KiB (see _capture / module docstring), which can
             # drop the trailing error events parse_run_error looks for.
-            run = self._capture(run_cmd, env)
+            run = self._capture(run_cmd, env, stdin_text=user_message)
         finally:
             try:
                 os.unlink(cfg_path)
@@ -735,9 +894,14 @@ class OpenCodeLLM(LLMCallBase):
             # and usage must stay the pure token/cost totals.
             usage=dict(meta) if meta else None,
             session_id=session_id,
+            # The session as it stands after this call, so a later call can
+            # continue it from any worker (resume_session only; see class doc).
+            session_transcript=(self._last_export_raw.encode() if self._resume_session
+                                and self._last_export_raw else None),
         )
 
-    def _capture(self, cmd: list, env: dict) -> SimpleNamespace:
+    def _capture(self, cmd: list, env: dict,
+                 stdin_text: Optional[str] = None) -> SimpleNamespace:
         """Run *cmd* capturing stdout to a temp FILE and return it.
 
         Returns a ``SimpleNamespace(returncode, stdout, stderr)`` (the same shape
@@ -747,7 +911,10 @@ class OpenCodeLLM(LLMCallBase):
         stdout at the OS pipe buffer (64 KiB on Linux) and still exits 0 when
         stdout is a pipe, so large ``run`` streams / ``export`` payloads come back
         cut mid-JSON and unparseable. A regular file has no such limit. stderr is
-        small, so it stays on a pipe. ``stdin=DEVNULL`` because ``run`` blocks on
+        small, so it stays on a pipe. ``stdin_text`` (the ``run`` message) is
+        handed over as a temp FILE on stdin, which opencode reads to EOF —
+        no argv size limit, and the pipe closes by itself; without it
+        ``stdin=DEVNULL`` because ``run`` blocks on
         an open stdin pipe. ``subprocess.TimeoutExpired`` propagates to the caller.
         """
         tmp = tempfile.NamedTemporaryFile(
@@ -755,11 +922,20 @@ class OpenCodeLLM(LLMCallBase):
         )
         out_path = tmp.name
         tmp.close()
+        in_path = None
+        if stdin_text is not None:
+            tmp_in = tempfile.NamedTemporaryFile(
+                mode="w", suffix=".txt", prefix="opencode_msg_", delete=False
+            )
+            tmp_in.write(stdin_text)
+            tmp_in.close()
+            in_path = tmp_in.name
         try:
-            with open(out_path, "w") as out_fh:
+            with open(out_path, "w") as out_fh, \
+                    (open(in_path, "r") if in_path else open(os.devnull, "r")) as in_fh:
                 proc = subprocess.run(
                     cmd,
-                    stdin=subprocess.DEVNULL,
+                    stdin=in_fh,
                     stdout=out_fh,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -772,10 +948,12 @@ class OpenCodeLLM(LLMCallBase):
                 returncode=proc.returncode, stdout=stdout, stderr=proc.stderr or ""
             )
         finally:
-            try:
-                os.unlink(out_path)
-            except OSError:
-                pass
+            for path in (out_path, in_path):
+                if path:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
 
     def _run_export(self, session_id: str, env: dict) -> dict:
         """``opencode export <id>`` → parsed session JSON (``{}`` on failure)."""
@@ -791,10 +969,12 @@ class OpenCodeLLM(LLMCallBase):
             )
             return {}
         try:
-            return json.loads(proc.stdout)
+            export = json.loads(proc.stdout)
         except json.JSONDecodeError:
             self.logger.warning("opencode export returned non-JSON for %s", session_id)
             return {}
+        self._last_export_raw = proc.stdout
+        return export
 
     def _extract_from_export(self, export: dict):
         """Pull final assistant text, usage metadata, a stream trace, and any error.
