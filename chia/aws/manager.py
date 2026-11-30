@@ -122,8 +122,18 @@ class AWSManager:
         node_type, machine = worker
         aws = self.cluster_config.aws_config
         changes = dict(aws.workers.get(node_type.name, {})) if aws else {}
-        if "image" in changes:
-            node_type = replace(node_type, docker=replace(node_type.docker, image=changes.pop("image")))
+        container = {key: changes.pop(key) for key in ("image", "run_options", "run_setup_commands")
+                     if key in changes}
+        if container:
+            docker = node_type.docker
+            if docker is None:
+                raise ValueError(f"aws: workers: {node_type.name}: {', '.join(container)} "
+                                 f"need a container, and '{node_type.name}' runs without one")
+            node_type = replace(node_type, docker=replace(
+                docker, image=container.get("image", docker.image),
+                run_options=[*docker.run_options, *container.get("run_options", [])],
+                run_setup_commands=[*docker.run_setup_commands,
+                                    *container.get("run_setup_commands", [])]))
         return node_type, replace(machine, **changes)
 
     def teardown(self, farm: Farm) -> None:

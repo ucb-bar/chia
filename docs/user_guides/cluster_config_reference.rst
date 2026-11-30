@@ -140,6 +140,11 @@ Top-level keys
      - ``None``
      - Provision GCP Compute Engine instances (with ``connection: tunnel`` or
        ``ts_user``). See `Cloud nodes`_.
+   * - ``aws``
+     - ``None``
+     - The account for the EC2 machines the FireSim flows launch at runtime
+       (``ecad``, ``amd_ecad``, ``firesim``), and overrides of their machines
+       and containers. See `aws (FireSim machines)`_.
    * - ``connection``
      - ``vpc``
      - How cloud workers reach the head: ``vpc``, ``tunnel`` or ``ts_user``.
@@ -388,7 +393,8 @@ Engine); everything downstream of provisioning is provider-agnostic.
   (recommended) or ``tunnel``.
 * With ``vpc``, a cluster uses one cloud: ``aws_nodes`` or ``gcp_nodes``.
 * Machines that a job launches at runtime with ``AWSManager`` follow the same
-  setting (``vpc`` or ``tunnel``).
+  setting (``vpc`` or ``tunnel``). They are set up by the ``aws:`` section, not
+  ``aws_nodes``. See `aws (FireSim machines)`_.
 * CHIA closes the cluster's cloud machines to all traffic except the cluster's
   own and SSH from the head: with a security group on AWS, with firewall rules
   on GCP. ``chia down`` deletes them.
@@ -574,6 +580,113 @@ under a named node type:
   * **OS Login** (``use_os_login: true``). Ties access to a GCP identity via IAM. You
     must register your ssh key manually (``gcloud compute os-login ssh-keys add``) and set
     ``ssh_user`` to the derived posix username. Use this when your org enforces OS Login.
+
+aws (FireSim machines)
+~~~~~~~~~~~~~~~~~~~~~~
+
+CHIA's FireSim flows launch EC2 machines while they run, through
+``AWSManager`` (``chia/aws/manager.py``), and terminate them when they're done:
+a Vivado build machine per bitstream and an F2 machine per simulation. ``chia
+up`` does not set these machines up, and neither the top-level
+``setup_commands`` nor ``available_node_types`` applies to them. CHIA defines
+them as three worker types in ``chia/firesim/specs.py``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 35 50
+
+   * - Worker type
+     - Used for
+     - Defaults
+   * - ``ecad``
+     - F2 bitstream (AGFI) builds
+     - z1d.2xlarge, FPGA Developer AMI, 500 GB disk, ``FireSim`` instance
+       profile; ``chia-chisel-build`` container with the AMI's Vivado
+   * - ``amd_ecad``
+     - Bitstream builds with AMD's Vivado ML 2024.2 Developer AMI
+     - z1d.2xlarge, that AMI, 500 GB disk; ``chia-chisel-build`` container
+       with the AMI's Vivado
+   * - ``firesim``
+     - F2 simulations
+     - f2.6xlarge, FPGA Developer AMI, 300 GB disk; ``chia-firesim``
+       container
+
+The ``aws:`` section gives the account the machines launch in and, under
+``workers:``, overrides these defaults per worker type: the machine, the
+container image, and extra container options and setup commands.
+
+.. code-block:: yaml
+
+   aws:
+       region: us-east-1
+       key_name: my-keypair
+       ssh_user: ubuntu
+       ssh_private_key: ${HOME}/.ssh/my-keypair.pem
+       workers:
+           ecad:                                # the worker type to override
+               InstanceType: z1d.6xlarge        # the EC2 machine
+               extra_args:
+                   IamInstanceProfile: {Name: my-profile}
+               image: "ghcr.io/me/my-build:latest"   # the container
+               run_options:
+                   - "-v $SSH_AUTH_SOCK:/ssh-agent"
+               run_setup_commands:
+                   - "cd /home/ray/chipyard && SSH_AUTH_SOCK=/ssh-agent git fetch origin"
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 25 50
+
+   * - Key
+     - Default
+     - Meaning
+   * - ``region``
+     - ``us-east-1``
+     - Region the machines launch in.
+   * - ``key_name``
+     - ``firesim``
+     - EC2 key pair the machines launch with.
+   * - ``ssh_user`` / ``ssh_private_key``
+     - ``ubuntu`` / ``None``
+     - How the head reaches the machines over SSH.
+   * - ``vpc_id``
+     - ``None``
+     - With ``connection: tunnel``, the VPC the machines launch in (default:
+       the account's default VPC).
+   * - ``s3_bucket``
+     - ``firesim-chia-builds``
+     - Bucket for FireSim build artifacts.
+   * - ``workers``
+     - ``{}``
+     - Overrides for ``ecad``, ``amd_ecad`` and ``firesim``, keyed by worker
+       type (see below).
+
+Each entry of ``workers:`` overrides one worker type, and every launch of that
+type uses its overrides. Keys left out keep the defaults above. A job that
+defines worker types of its own (a ``NodeTypeConfig`` / ``AWSNodeConfig`` pair
+passed to ``AWSManager.launch``) can override them here by their names too; an
+entry whose name the job never launches is ignored.
+
+* ``image``, ``run_options`` and ``run_setup_commands`` override the
+  container (see `Container config`_). ``image`` replaces the image;
+  ``run_options`` and ``run_setup_commands`` are added after the worker type's
+  own, so they run in the container after it starts, before its Ray worker.
+  Use them for what the container needs that its image lacks, e.g. fetching a
+  repo or installing a package. Setting any of the three on a worker type that
+  runs without a container is an error.
+* Every other key overrides the EC2 machine: ``InstanceType``, ``ImageId``,
+  ``setup_commands``, ``setup_timeout``, ``extra_args`` and the other
+  ``AWSNodeConfig`` fields (``chia/cluster/aws_nodes.py``). Unlike in
+  `aws_nodes`_, an unknown key is an error, so ``RunInstances`` arguments go
+  under ``extra_args``, which replaces the worker type's own (e.g. its root
+  volume and instance profile). A machine's ``setup_commands`` run on the host, before CHIA pulls
+  the image, so they can't change the container.
+
+CHIA runs ``docker run`` and the container's setup commands in one ``ssh -A``
+session to the machine. So with ``-v $SSH_AUTH_SOCK:/ssh-agent`` in
+``run_options``, the setup commands can use your forwarded ssh-agent at
+``/ssh-agent``, e.g. to fetch from private repos; the socket closes when that
+session ends.
 
 Referencing cloud nodes (``@`` placeholders)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
