@@ -276,6 +276,47 @@ def parse_rate_limit_reset(text: str) -> datetime | None:
     return reset.astimezone(timezone.utc)
 
 
+def _run_in_session(
+    cmd: list[str],
+    *,
+    input: str,
+    timeout: float | None,
+    cwd: str | None,
+    env: dict[str, str],
+) -> subprocess.CompletedProcess:
+    """Run cmd as a subprocess.
+
+    ``codex`` is a Node launcher that runs the native Codex binary as a child.
+    ``subprocess.run`` kills only the launcher on timeout, with SIGKILL, which
+    the launcher cannot forward: the binary would outlive it, still holding
+    the thread's writer lock, so a retry that resumes the thread fails with
+    "thread-store conflict". On timeout (or any interruption) this kills the
+    whole process group, SIGTERM then SIGKILL, and only then re-raises.
+    """
+    from chia.base.pid_registry import _kill_pid
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(input, timeout=timeout)
+    except BaseException:
+        _kill_pid(proc.pid, is_pgid=True)
+        try:
+            proc.communicate(timeout=10)
+        except Exception:
+            proc.kill()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def _toml(value: str) -> str:
     return json.dumps(value)
 
@@ -513,15 +554,13 @@ class CodexLLM(LLMCallBase):
         os.close(fd)
         try:
             resume_session_id = self._session_id if self._resume_session else None
-            result = subprocess.run(
+            result = _run_in_session(
                 self._build_cmd(
                     tools or [],
                     output_last_message_path=output_path,
                     resume_session_id=resume_session_id,
                 ),
                 input=self._format_prompt(user_message),
-                capture_output=True,
-                text=True,
                 timeout=self.timeout_seconds,
                 cwd=self.work_dir or None,
                 env=os.environ.copy(),
@@ -721,20 +760,23 @@ class CodexLLM(LLMCallBase):
                     meta[dest] = meta.get(dest, 0) + cache[source]
 
     def _classify_error(self, cli: QueryResult) -> None:
-        combined = "\n".join(part for part in (cli.stderr, cli.result, cli.stream_result) if part)
-        lower = combined.lower()
+        if cli.returncode == 0:
+            return
+        # Errors are reported on stderr and in the event stream
+        diagnostics = "\n".join(part for part in (cli.stderr, cli.stream_result) if part)
+        diag_lower = diagnostics.lower()
         if (
-            any(k in lower for k in ("rate limit", "usage limit", "too many requests"))
-            or _RATE_LIMIT_429_RE.search(combined)
+            any(k in diag_lower for k in ("rate limit", "usage limit", "too many requests"))
+            or _RATE_LIMIT_429_RE.search(diagnostics)
         ):
             raise RateLimitError(
                 node_id=self._get_node_id(),
-                reset_time=parse_rate_limit_reset(combined),
-                raw_message=combined[:300],
+                reset_time=parse_rate_limit_reset(diagnostics),
+                raw_message=diagnostics[:300],
                 exit_code=cli.returncode,
             )
-        if cli.returncode == 0:
-            return
+        combined = "\n".join(part for part in (cli.stderr, cli.result, cli.stream_result) if part)
+        lower = combined.lower()
         node_id = self._get_node_id()
         for error_cls, patterns in _ERROR_PATTERNS:
             if any(pattern in lower for pattern in patterns):
