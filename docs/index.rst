@@ -63,6 +63,7 @@ Originally CHIA stood for:
    case-studies/timing-optimization
    case-studies/architectural-discovery-basic
    case-studies/circt-issue-solving
+   case-studies/fast-simulators
 
 .. toctree::
    :maxdepth: 2
