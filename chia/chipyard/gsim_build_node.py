@@ -11,6 +11,7 @@ executable, so there is a single source of truth for how a model is built.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import hashlib
 import os
 from pathlib import Path
@@ -18,13 +19,43 @@ import subprocess
 import time
 
 from chia.base.ChiaFunction import ChiaFunction
-from chia.chipyard.gsim_state_def import GsimBuildArtifact
 
 
 GSIM_TARGET = "gsim"
 GSIM_CYCLE_TIMEOUT_RETURN_CODE = 124
 DEFAULT_GSIM_PATH = "/opt/gsim"
 CHIPYARD_MAKEFILE_RELATIVE = Path("mk/chipyard.mk")
+
+
+@dataclass
+class GsimBuildArtifact:
+    """Result of :meth:`GsimBuildNode.build`.
+
+    GSIM consumes an already-elaborated CHIRRTL file and emits a native model
+    executable.  The source path/hash and exact commands are retained so a
+    caller can prove which elaboration produced the model and reproduce a
+    failed compiler invocation.
+    """
+
+    name: str
+    simulator_binary_content: bytes
+    simulator_binary_name: str
+    config: str
+    config_package: str
+    model: str
+    model_package: str
+    dut_name: str
+    target: str
+    success: bool
+    stdout: str
+    stderr: str
+    returncode: int
+    build_seconds: float = 0.0
+    firrtl_path: str = ""
+    firrtl_sha256: str = ""
+    commands: list[list[str]] = field(default_factory=list)
+    vcd_support: bool = False
+    dramsim_support: bool = False
 
 
 def find_chipyard_firrtl(
@@ -283,7 +314,7 @@ class GsimBuildNode:
         ]
         _cxx_gsim = os.environ.get(
             "CHIA_GSIM_CXX",
-            "clang++ --gcc-install-dir="
+            "clang++-19 --gcc-install-dir="
             "/home/ray/chipyard/.conda-env/lib/gcc/x86_64-conda-linux-gnu/13.2.0",
         )
         if _cxx_gsim:

@@ -17,8 +17,8 @@ from chia.base.ChiaFunction import ChiaFunction
 from chia.chipyard.gsim_build_node import (
     GSIM_CYCLE_TIMEOUT_RETURN_CODE,
     GSIM_TARGET,
+    GsimBuildArtifact,
 )
-from chia.chipyard.gsim_state_def import GsimBuildArtifact
 from chia.chipyard.state_def import BuildArtifact, RunResult, WaveWindow
 
 

@@ -3,9 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from chia.chipyard.gsim_build_node import GSIM_CYCLE_TIMEOUT_RETURN_CODE
+from chia.chipyard.gsim_build_node import GSIM_CYCLE_TIMEOUT_RETURN_CODE, GsimBuildArtifact
 from chia.chipyard.gsim_run_node import GsimRunNode
-from chia.chipyard.gsim_state_def import GsimBuildArtifact
 
 
 def _artifact(script: str) -> GsimBuildArtifact:
