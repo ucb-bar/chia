@@ -81,6 +81,11 @@ jobs:
     uses: ./.github/workflows/firemarshal.yml
     secrets: inherit
 
+  gsim:
+    needs: chipyard
+    uses: ./.github/workflows/gsim.yml
+    secrets: inherit
+
   firesim:
     needs: chia
     uses: ./.github/workflows/firesim.yml

@@ -9,19 +9,19 @@ collected with ``get()`` -- exactly how the DSE loop schedules them:
   * ``GsimRunNode.run`` carries ``resources={"verilator_run": 1}``  -> a run
     worker materialises that binary and executes the RISC-V ELF.
 
-The cluster workers use ``ghcr.io/ucb-chia/chia-gsim-build:latest`` (see
-``cluster_gsim.yaml``), so ``--chipyard`` / ``--gsim`` are container paths. The
+The cluster workers use ``ghcr.io/ucb-bar/chia-gsim:latest`` (see
+``cluster_gsim.yaml``), so ``CHIPYARD`` / ``GSIM`` are container paths. The
 workload is the one driver-local input: it is read here and shipped as bytes.
 
-Skipped unless a workload is supplied and a cluster is reachable, so it never
-runs during ordinary unit-test collection:
+Every setting is a constant below. Set ``WORKLOAD`` to a RISC-V ELF on the
+driver to enable the test; while it is None, or no cluster is reachable, the
+test skips, so it never runs during ordinary unit-test collection:
 
     ray up chia/chipyard/test/cluster/cluster_gsim.yaml
-    RAY_ADDRESS=auto pytest chia/chipyard/test/test_gsim_live.py -s \
-        --workload /path/to/hello.riscv
+    pytest chia/chipyard/test/test_gsim_live.py -s
 
-The MegaBoomMGBigCacheConfig build is large; keep ``--gsim-build-timeout``
-generous (default 60000s). Pass ``-s`` to watch build/run progress.
+The MegaBoomMGBigCacheConfig build is large; keep ``BUILD_TIMEOUT_SECONDS``
+generous. Pass ``-s`` to watch build/run progress.
 """
 
 from __future__ import annotations
@@ -35,7 +35,48 @@ import pytest
 from chia.chipyard.gsim_build_node import GsimBuildNode
 from chia.chipyard.gsim_run_node import GsimRunNode
 
-NAMESPACE = os.environ.get("GSIM_TEST_NAMESPACE", "gsim_live_test")
+# ── Settings ──────────────────────────────────────────────────────────────────
+
+# Driver-local RISC-V (.riscv) ELF to run; read here and shipped to the run
+# node. None skips the test.
+WORKLOAD: str | None = None
+
+# Ray head to connect to. "auto" honours $RAY_ADDRESS, else finds a local head.
+RAY_ADDRESS = "auto"
+# Seconds to wait for ray.init before skipping.
+RAY_CONNECT_TIMEOUT_SECONDS = 60.0
+NAMESPACE = "gsim_live_test"
+# chia repo root (holding chia/) whose package is shipped to the workers via
+# py_modules. None ships the imported chia package.
+CHIA_SRC_ROOT: str | None = None
+
+# Paths inside the worker container (the image's layout).
+CHIPYARD = "/home/ray/chipyard"   # Chipyard checkout to elaborate from
+GSIM = "/opt/gsim"                # gsim checkout with mk/chipyard.mk (GSIM_PATH)
+WORK_DIR = "/tmp/gsim-live"       # worker-local scratch dir for the run node
+
+# What to build.
+CONFIG = "MegaBoomMGBigCacheConfig"
+CONFIG_PACKAGE = "chipyard"
+DUT = "large-boom"                # gsim dutName selecting codegen tuning
+# Parallel make jobs for the emulator compile on the worker.
+JOBS = 32
+# Extra gsim codegen flags (GSIM_FLAGS_EXTRA): split the emitted C++ so a large
+# design compiles in parallel instead of as one giant translation unit.
+EXTRA_GSIM_FLAGS = "--supernode-max-size=65 --cpp-max-size-KB=4096"
+CLEAN = True                      # wipe the build tree first (False: fast re-run)
+ELABORATE = True                  # force Chipyard re-elaboration (False: reuse FIRRTL)
+BUILD_TIMEOUT_SECONDS = 60_000
+
+# How to run it.
+RUN_CYCLES = 100_000_000
+RESET_CYCLES = 388
+RUN_TIMEOUT_SECONDS = 3_600
+# Build and run with SimDRAM/DRAMSim2. A WithBlackBoxSimMem design gets its
+# program loaded this way (the run node adds +loadmem on this path).
+DRAMSIM = True
+# Driver-local DRAMSim2 .ini files, shipped to the run node.
+DRAMSIM_INI_DIR = Path(__file__).resolve().parent / "dramsim_ini"
 
 
 def _gsim_runtime_env(src_root: str | None) -> dict:
@@ -67,23 +108,23 @@ def _gsim_runtime_env(src_root: str | None) -> dict:
 
 
 @pytest.fixture(scope="session")
-def ray_cx(pytestconfig):
+def ray_cx():
     """Connect to the Ray cluster once per session (or reuse an existing
-    connection). Skips the live tests if there is no workload to run or no
-    cluster is reachable. The connect is bounded by --ray-connect-timeout so a
-    stale/unreachable head skips rather than hanging."""
+    connection). Skips the live test if there is no workload to run or no
+    cluster is reachable. The connect is bounded by RAY_CONNECT_TIMEOUT_SECONDS
+    so a stale/unreachable head skips rather than hanging."""
     # Nothing to schedule without a workload -- skip before touching Ray, so
     # ordinary `pytest` runs never try to connect to a cluster.
-    if not pytestconfig.getoption("--workload"):
-        pytest.skip("live test needs --workload=/path/to/x.riscv")
+    if not WORKLOAD:
+        pytest.skip("live test needs WORKLOAD set in test_gsim_live.py")
 
     ray = pytest.importorskip("ray")
-    address = pytestconfig.getoption("--ray-address")
+    address = RAY_ADDRESS
     if ray.is_initialized():
         yield ray
         return
 
-    runtime_env = _gsim_runtime_env(pytestconfig.getoption("--chia-src-root")) or None
+    runtime_env = _gsim_runtime_env(CHIA_SRC_ROOT) or None
 
     # ray.init has no timeout argument and can block on a stale head, so run it
     # in a worker thread and skip if it does not return in time.
@@ -103,7 +144,7 @@ def ray_cx(pytestconfig):
         except Exception as exc:  # noqa: BLE001 -- reported as a skip below
             outcome["err"] = exc
 
-    connect_timeout = pytestconfig.getoption("--ray-connect-timeout")
+    connect_timeout = RAY_CONNECT_TIMEOUT_SECONDS
     thread = threading.Thread(target=_connect, daemon=True)
     thread.start()
     thread.join(connect_timeout)
@@ -120,34 +161,25 @@ def ray_cx(pytestconfig):
 
 
 @pytest.fixture
-def workload(pytestconfig) -> Path:
-    raw = pytestconfig.getoption("--workload")
-    if not raw:
-        pytest.skip("live test needs --workload=/path/to/x.riscv")
-    path = Path(raw).expanduser().resolve()
+def workload() -> Path:
+    if not WORKLOAD:
+        pytest.skip("live test needs WORKLOAD set in test_gsim_live.py")
+    path = Path(WORKLOAD).expanduser().resolve()
     if not path.is_file():
         pytest.skip(f"workload not found: {path}")
     return path
 
 
-@pytest.mark.live
-def test_build_megaboom_mg_and_run_workload(ray_cx, workload, pytestconfig):
+def test_build_megaboom_mg_and_run_workload(ray_cx, workload):
     from chia.base.ChiaFunction import get
 
-    chipyard = pytestconfig.getoption("--chipyard")
-    gsim = pytestconfig.getoption("--gsim")
-    config = pytestconfig.getoption("--gsim-config")
-    config_package = pytestconfig.getoption("--gsim-config-package")
-    dut = pytestconfig.getoption("--gsim-dut")
-    work_dir = pytestconfig.getoption("--gsim-work-dir")
-    run_cycles = pytestconfig.getoption("--gsim-run-cycles")
-    reset_cycles = pytestconfig.getoption("--gsim-reset-cycles")
-    build_timeout = pytestconfig.getoption("--gsim-build-timeout")
-    run_timeout = pytestconfig.getoption("--gsim-run-timeout")
-    jobs = pytestconfig.getoption("--gsim-jobs")
-    extra_gsim_flags = tuple(shlex.split(pytestconfig.getoption("--gsim-extra-flags")))
-    dramsim = pytestconfig.getoption("--dramsim") == "1"
-    dramsim_ini_dir = Path(pytestconfig.getoption("--dramsim-ini-dir"))
+    chipyard, gsim, work_dir = CHIPYARD, GSIM, WORK_DIR
+    config, config_package, dut = CONFIG, CONFIG_PACKAGE, DUT
+    run_cycles, reset_cycles = RUN_CYCLES, RESET_CYCLES
+    build_timeout, run_timeout = BUILD_TIMEOUT_SECONDS, RUN_TIMEOUT_SECONDS
+    jobs = JOBS
+    extra_gsim_flags = tuple(shlex.split(EXTRA_GSIM_FLAGS))
+    dramsim, dramsim_ini_dir = DRAMSIM, DRAMSIM_INI_DIR
 
     # This config (MegaBoomMGBigCacheConfig) uses WithBlackBoxSimMem, so memory
     # lives in the SimDRAM backing store and the program must be preloaded with
@@ -173,8 +205,8 @@ def test_build_megaboom_mg_and_run_workload(ray_cx, workload, pytestconfig):
         timeout_seconds=build_timeout,
         extra_gsim_flags=extra_gsim_flags,
         enable_dramsim=dramsim,
-        clean=pytestconfig.getoption("--gsim-clean") == "1",
-        elaborate=pytestconfig.getoption("--gsim-elaborate") == "1",
+        clean=CLEAN,
+        elaborate=ELABORATE,
     )
     # chia_remote dispatches the *unbound* method, so the node instance is
     # passed explicitly as the first arg (self) -- same as firemarshal_node.

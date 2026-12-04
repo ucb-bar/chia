@@ -1,0 +1,3304 @@
+ucb-bar/gsim changes on top of OpenXiangShan/gsim, as one combined diff.
+
+  base:   OpenXiangShan/gsim d8b0eb7db4909e9de248543e1a82946f7678549d
+  result: ucb-bar/gsim master 28352fa404cf6ffa90dee1f67e4f5b5883fda3a8
+          (tree dad6afe9bebb991a73c2013a6c49e7d7a051ad95), minus site-specific
+          paths: WAVEFORM.md is left out, and mk/chipyard.mk's DRAMSIM_INI
+          defaults to /tmp/dramsim_ini. Applied tree:
+          9aa3401bd33ff8b89cd0557ce83f880395bddf7e
+
+Aapplied by dockerfiles/GsimDockerfile with
+`git apply`. Covers the
+Chipyard runtime and build flow (emu/chipyard/, mk/chipyard.mk), clock-domain
+inference and gating, VCD dumping, extmodule/reset fixes, wide printf
+operands and truncated-shift widths.
+
+diff --git a/.gitignore b/.gitignore
+index aa0c883429f6d71dfbdece82eb48eee78e5cee46..a05adb1769db65c7adca3ec7a4e94cbc832c3c85 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -20,3 +20,5 @@ playground/
+ 
+ # nix build .
+ result
++
++*-env/
+diff --git a/Makefile b/Makefile
+index 3f196e1319f72eb09fd610210e15c0cdd5824414..46f1e648f1f93801f0ef65e10138c1a8a91701e3 100644
+--- a/Makefile
++++ b/Makefile
+@@ -250,6 +250,7 @@ EMU_SRCS += $(EMU_MAIN_SRCS) $(EMU_GEN_SRCS)
+ EMU_CFLAGS := -O1 -MMD $(addprefix -I, $(abspath $(GEN_CPP_DIR))) $(EMU_CFLAGS) # allow to overwrite optimization level
+ EMU_CFLAGS += $(MODE_FLAGS) $(CFLAGS_DUT) -Wno-parentheses-equality
+ EMU_CFLAGS += -fbracket-depth=2048
++EMU_CFLAGS += $(EMU_CFLAGS_EXTRA)
+ #EMU_CFLAGS += -fsanitize=address -fsanitize-address-use-after-scope
+ #EMU_CFLAGS += -fsanitize=undefined -fsanitize=pointer-compare -fsanitize=pointer-subtract
+ #EMU_CFLAGS += -pg -ggdb
+diff --git a/emu/chipyard/gen_commit_bindings.py b/emu/chipyard/gen_commit_bindings.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..f084076b7edd6f370fee178ebcc0623a4dce1e1f
+--- /dev/null
++++ b/emu/chipyard/gen_commit_bindings.py
+@@ -0,0 +1,115 @@
++#!/usr/bin/env python3
++r"""Emit the commit-slot bindings for --insts (and PC-triggered wave windows).
++
++gsim names every model member by its `$`-separated FIRRTL path, e.g.
++  chiptop0$system$tile_prci_domain$element_reset_domain$boom_tile$core$rob$...
++
++Those names cannot travel as make variables or -D flags: make expands `$s`,
++`$t`, `$c` inside a variable's value (turning `chiptop0$system$tile` into
++`chiptop0ystemile`), and the shell would expand them again in a recipe. So the
++bindings are discovered here and written into a header that the emulator build
++-includes -- the names never touch a command line.
++
++Which signal to count matters. BOOM's own instret counter is
++  debug_irt_reg := debug_irt_reg + PopCount(rob.io.commit.arch_valids)
++(boom/v3/exu/core.scala), and
++  io.commit.arch_valids(w) := will_commit(w) && !rob_predicated(com_idx)
++(boom/v3/exu/rob.scala), so arch_valids -- not the wider `valids` -- is what
++retires architecturally. Counting `valids` would overcount predicated-off SFB
++instructions. The default pattern therefore matches the node firtool emits for
++that expression.
++
++Usage:
++  gen_commit_bindings.py <TestHarness.h> <out.h> [valid_regex] [pc_regex]
++
++The regexes must contain one capture group holding the slot index. Anchor with
++\Z rather than `$`: these arrive via make, which expands `$` in a variable
++value just as it would in a member name. Writes a
++header declaring zero slots (rather than failing) when nothing matches, so the
++build still succeeds and the emulator reports the flag as unavailable.
++"""
++import re
++import sys
++
++# BOOM v3: `and(will_commit[w], eq(rob_predicated[com_idx], 0))`, i.e. the node
++# firtool names _io_commit_arch_valids_<w>_T_1. The port itself is optimised
++# away, but this temporary carries exactly its value.
++DEFAULT_VALID = r"_io_commit_arch_valids_(\d+)_T_1"
++DEFAULT_PC = r"io_commit_uops_(\d+)_debug_pc"
++
++MAX_SLOTS = 8  # matches the switch in gsim_runtime.cpp
++
++
++def find_members(header_text, pattern):
++    """Map slot index -> full member name, for members declared in the header."""
++    # Member declarations look like:  uint8_t <name>; // width = 1, lineno = N
++    decl = re.compile(r"^\s*(?:uint\d+_t|unsigned _BitInt\(\d+\))\s+"
++                      r"([A-Za-z_0-9$]+)\s*;", re.M)
++    slot_re = re.compile(pattern)
++    found = {}
++    for m in decl.finditer(header_text):
++        name = m.group(1)
++        s = slot_re.search(name)
++        if not s:
++            continue
++        # Ignore gsim's internal duplicates for registered state.
++        if name.endswith("$NEXT") or name.endswith("$PREV"):
++            continue
++        idx = int(s.group(1))
++        if idx >= MAX_SLOTS:
++            # Dropping it would undercount --insts without any warning.
++            sys.exit("gen_commit_bindings: %s is slot %d, but gsim_runtime.cpp "
++                     "handles at most %d; raise MAX_SLOTS and add cases there"
++                     % (name, idx, MAX_SLOTS))
++        if idx not in found:
++            found[idx] = name
++    return found
++
++
++def main():
++    if not 3 <= len(sys.argv) <= 5:
++        sys.exit("usage: gen_commit_bindings.py <TestHarness.h> <out.h> "
++                 "[valid_regex] [pc_regex]")
++    header, out_path = sys.argv[1], sys.argv[2]
++    valid_re = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else DEFAULT_VALID
++    pc_re = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else DEFAULT_PC
++
++    text = open(header).read()
++    valids = find_members(text, valid_re)
++    pcs = find_members(text, pc_re)
++
++    lines = ["// GENERATED by gen_commit_bindings.py -- do not edit.",
++             "//",
++             "// Commit-slot bindings for --insts and PC-triggered wave windows,",
++             "// discovered in the model header gsim emitted for this design.",
++             "#ifndef CHIA_GSIM_COMMIT_BINDINGS_H",
++             "#define CHIA_GSIM_COMMIT_BINDINGS_H",
++             ""]
++
++    if not valids:
++        lines += [
++            "// No commit-valid members matched /%s/." % valid_re,
++            "// --insts will report itself unavailable rather than silently never firing.",
++            "#define CHIA_GSIM_COMMIT_SLOTS 0",
++        ]
++        print("gen_commit_bindings: no match for /%s/; 0 slots" % valid_re)
++    else:
++        n = max(valids) + 1
++        if sorted(valids) != list(range(n)):
++            sys.exit("gen_commit_bindings: commit slots are not contiguous: %s"
++                     % sorted(valids))
++        lines.append("#define CHIA_GSIM_COMMIT_SLOTS %d" % n)
++        for i in range(n):
++            lines.append("#define CHIA_GSIM_COMMIT_VALID_%d %s" % (i, valids[i]))
++        for i in range(n):
++            if i in pcs:
++                lines.append("#define CHIA_GSIM_COMMIT_PC_%d %s" % (i, pcs[i]))
++        print("gen_commit_bindings: %d commit slot(s), %d with PC"
++              % (n, sum(1 for i in range(n) if i in pcs)))
++
++    lines += ["", "#endif  // CHIA_GSIM_COMMIT_BINDINGS_H", ""]
++    open(out_path, "w").write("\n".join(lines))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/emu/chipyard/gen_simdram_shim.py b/emu/chipyard/gen_simdram_shim.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..34e1ca2764e876b6d89c156e715de167c8be6776
+--- /dev/null
++++ b/emu/chipyard/gen_simdram_shim.py
+@@ -0,0 +1,205 @@
++#!/usr/bin/env python3
++"""Generate the SimDRAM host-model shim from gsim's emitted model header.
++
++gsim compiles an extmodule into a plain C function call whose parameter *types*
++follow the port widths -- uint64_t for a 64-bit data beat, unsigned _BitInt(N)
++beyond, with the write strobe following DATA_BITS/8, the address ADDR_BITS and
++the AXI id ID_BITS. It declares that function with C++ linkage, so a definition
++must match the declaration's types exactly or it will not link, and a template
++would mangle differently.
++
++Enumerating widths by hand means guessing what gsim will emit. Instead, read the
++declaration back out of the header gsim just generated and emit a definition
++with precisely those types, forwarding into the width-generic simdram_core().
++That works for any geometry with no prediction and no hardcoded table.
++
++Usage:  gen_simdram_shim.py <TestHarness.h> <out.cpp> [design.fir]
++
++gsim also passes every extmodule parameter as a 32-bit int, so a MEM_SIZE of
++64 GiB arrives as 0 and a MEM_BASE or CLOCK_HZ past 2^32 arrives truncated.
++Given the FIRRTL, the shim restores the full values: it tables every value each
++SimDRAM instance declares and maps a truncated int back to the unique table
++entry with the same low 32 bits. Without the FIRRTL, values are zero-extended
++from 32 bits (correct only when they fit).
++
++Exits 0 and writes an empty translation unit if the design has no SimDRAM, so
++it can be run unconditionally from a build script.
++"""
++import re
++import sys
++
++# Positional meaning of SimDRAM's arguments. The widths vary by config but the
++# port *bundle* comes from testchipip's blackbox definition and is fixed, so the
++# positions are stable: 8 parameters (alphabetical, as firtool sorts them), then
++# every input in FIRRTL declaration order, then every output by reference --
++# outputs land last because gsim's registered-output model add_member()s their
++# raw nodes after all the inputs.
++PARAMS = ["ADDR_BITS", "CHIP_ID", "CLOCK_HZ", "DATA_BITS",
++          "ID_BITS", "LINE_SIZE", "MEM_BASE", "MEM_SIZE"]
++INPUTS = ["reset",
++          "aw_valid", "aw_id", "aw_addr", "aw_len", "aw_size",
++          "aw_burst", "aw_lock", "aw_cache", "aw_prot", "aw_qos",
++          "w_valid", "w_data", "w_strb", "w_last",
++          "b_ready",
++          "ar_valid", "ar_id", "ar_addr", "ar_len", "ar_size",
++          "ar_burst", "ar_lock", "ar_cache", "ar_prot", "ar_qos",
++          "r_ready"]
++OUTPUTS = ["aw_ready", "w_ready",
++           "b_valid", "b_id", "b_resp",
++           "ar_ready",
++           "r_valid", "r_id", "r_data", "r_resp", "r_last"]
++EXPECTED = len(PARAMS) + len(INPUTS) + len(OUTPUTS)   # 46
++
++EMPTY = "// This design instantiates no SimDRAM; nothing to generate.\n"
++
++# Parameters that can exceed 32 bits and must be restored from the FIRRTL.
++WIDE = ["CLOCK_HZ", "MEM_BASE", "MEM_SIZE"]
++
++
++def fir_wide_values(fir_path):
++    """{param: sorted distinct values} over every `defname = SimDRAM` block."""
++    vals = {p: set() for p in WIDE}
++    lines = iter(open(fir_path))
++    for line in lines:
++        if line.strip() != "defname = SimDRAM":
++            continue
++        for pl in lines:
++            m = re.match(r"\s*parameter\s+(\w+)\s*=\s*(\d+)\s*$", pl)
++            if not m:
++                break
++            if m.group(1) in vals:
++                vals[m.group(1)].add(int(m.group(2)))
++    for p, vs in vals.items():
++        lows = {}
++        for v in vs:
++            if v >> 64:
++                sys.exit(f"gen_simdram_shim: SimDRAM {p} = {v} does not fit 64 bits")
++            if lows.setdefault(v & 0xFFFFFFFF, v) != v:
++                sys.exit(f"gen_simdram_shim: SimDRAM {p} values {lows[v & 0xFFFFFFFF]} "
++                         f"and {v} share their low 32 bits; cannot recover from gsim's "
++                         f"truncated int")
++    return {p: sorted(vs) for p, vs in vals.items()}
++
++
++def split_args(decl: str):
++    """Split a parameter list on commas that are not inside parentheses.
++    `unsigned _BitInt(256)` contains a comma-free paren group, but guard anyway.
++    """
++    out, depth, cur = [], 0, ""
++    for ch in decl:
++        if ch == "(":
++            depth += 1
++        elif ch == ")":
++            depth -= 1
++        if ch == "," and depth == 0:
++            out.append(cur.strip())
++            cur = ""
++        else:
++            cur += ch
++    if cur.strip():
++        out.append(cur.strip())
++    return out
++
++
++def main():
++    if len(sys.argv) not in (3, 4):
++        sys.exit("usage: gen_simdram_shim.py <TestHarness.h> <out.cpp> [design.fir]")
++    header, out_path = sys.argv[1], sys.argv[2]
++    fir_path = sys.argv[3] if len(sys.argv) == 4 else None
++
++    src = open(header).read()
++    m = re.search(r"^void SimDRAM\((.*?)\);", src, re.M | re.S)
++    if not m:
++        open(out_path, "w").write(EMPTY)
++        print("gen_simdram_shim: no SimDRAM in this design")
++        return
++
++    args = split_args(m.group(1))
++    if len(args) != EXPECTED:
++        sys.exit(
++            f"gen_simdram_shim: SimDRAM has {len(args)} arguments, expected "
++            f"{EXPECTED}.\nThe port bundle differs from the one this shim knows "
++            f"how to map positionally; update PARAMS/INPUTS/OUTPUTS.\n"
++            f"declaration: void SimDRAM({m.group(1)});")
++
++    # Each argument is "<type> _<n>" or "<type>& _<n>"; keep the type, rename to
++    # something meaningful so the generated body reads.
++    names = PARAMS + INPUTS + OUTPUTS
++    typed = []
++    for arg, name in zip(args, names):
++        t = re.sub(r"\s*\b_\d+\s*$", "", arg).strip()
++        typed.append((t, name))
++
++    sig = ",\n    ".join(f"{t} {n}" for t, n in typed)
++    unused = " ".join(f"(void){n};" for n in
++                      ("aw_burst", "aw_lock", "aw_cache", "aw_prot", "aw_qos",
++                       "ar_burst", "ar_lock", "ar_cache", "ar_prot", "ar_qos"))
++    tmap = {n: t for t, n in typed}
++    data_t = tmap["w_data"]
++
++    wide = fir_wide_values(fir_path) if fir_path else {p: [] for p in WIDE}
++    tables = "\n".join(
++        f"static const uint64_t k{p}[] = {{"
++        + ", ".join(f"{v}ULL" for v in wide[p] or [0]) + f"}};"
++        for p in WIDE)
++    widen = "\n  ".join(
++        f"const uint64_t {p.lower()} = widen({p}, k{p}, sizeof(k{p}) / sizeof(k{p}[0]));"
++        for p in WIDE)
++
++    body = f"""// GENERATED by gen_simdram_shim.py -- do not edit.
++//
++// Signature taken verbatim from the model header gsim emitted for this design,
++// so it matches whatever port geometry this config produced. Forwards into the
++// width-generic simdram_core().
++
++#include <cstddef>
++#include <cstdint>
++#include "gsim_simdram.h"
++
++// Full-width parameter values from the FIRRTL; gsim passes them as 32-bit ints.
++{tables}
++
++static uint64_t widen(int v, const uint64_t *full, size_t n) {{
++  const uint32_t lo = static_cast<uint32_t>(v);
++  for (size_t i = 0; i < n; i++)
++    if (static_cast<uint32_t>(full[i]) == lo) return full[i];
++  return lo;
++}}
++
++void SimDRAM(
++    {sig}) {{
++  {unused}
++  SimDramPorts in{{}};
++  in.reset = reset;
++  in.aw_valid = aw_valid; in.aw_id = (uint8_t)aw_id;
++  in.aw_addr = (uint64_t)aw_addr; in.aw_len = aw_len; in.aw_size = aw_size;
++  in.w_valid = w_valid; in.w_last = w_last; in.w_strb = (uint64_t)w_strb;
++  in.w_data = &w_data;
++  in.b_ready = b_ready;
++  in.ar_valid = ar_valid; in.ar_id = (uint8_t)ar_id;
++  in.ar_addr = (uint64_t)ar_addr; in.ar_len = ar_len; in.ar_size = ar_size;
++  in.r_ready = r_ready;
++
++  {data_t} rbuf{{}};
++  SimDramOuts out{{}};
++  out.r_data = &rbuf;
++
++  {widen}
++  simdram_core(ADDR_BITS, CHIP_ID, clock_hz, DATA_BITS, ID_BITS,
++               LINE_SIZE, mem_base, mem_size, in, out);
++
++  aw_ready = out.aw_ready; w_ready = out.w_ready;
++  b_valid = out.b_valid; b_id = out.b_id; b_resp = out.b_resp;
++  ar_ready = out.ar_ready;
++  r_valid = out.r_valid; r_id = out.r_id; r_resp = out.r_resp;
++  r_last = out.r_last; r_data = rbuf;
++}}
++"""
++    open(out_path, "w").write(body)
++    print(f"gen_simdram_shim: " + ", ".join(f"{p} = {wide[p]}" for p in WIDE))
++    print(f"gen_simdram_shim: data = {data_t}, "
++          f"strobe = {tmap['w_strb']}, addr = {tmap['ar_addr']}, id = {tmap['ar_id']}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/emu/chipyard/gen_tma_shim.py b/emu/chipyard/gen_tma_shim.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..d777daeace0ce4a8102ab8726efeb2730fefb007
+--- /dev/null
++++ b/emu/chipyard/gen_tma_shim.py
+@@ -0,0 +1,176 @@
++#!/usr/bin/env python3
++"""Generate the SimTMACounterDump host shim from gsim's emitted model header.
++
++Same approach as gen_simdram_shim.py, and for the same reason: gsim declares
++each extmodule with C++ linkage and parameter types that follow the port widths,
++so a host definition must match the declaration exactly or it will not link, and
++the counter *count* is a property of the design rather than something to
++hardcode.  Read the declaration back out of the header gsim just wrote and emit
++a definition with precisely those types.
++
++Argument order is gsim's ABI (instsGenerator.cpp:computeExtMod): every parameter
++first, then the port leaves in FIRRTL declaration order.  The clock input is
++absorbed into the extmodule's clock and does not appear, and the blackbox has no
++outputs, so the shape is fixed:
++
++    NUM_COUNTERS, TILE_ID, reset, counters_0 .. counters_<N-1>
++
++The two parameters are positional, as they are for SimDRAM: firtool sorts
++extmodule parameters alphabetically and NUM_COUNTERS < TILE_ID.
++
++Counter names come from the DPI implementation that Verilator uses, so the two
++flows print the same table from one source of truth rather than a fourth copy of
++the list.
++
++Usage:  gen_tma_shim.py <TestHarness.h> <out.cpp> [<chipyard-root>]
++
++Exits 0 and writes an empty translation unit if the design has no
++SimTMACounterDump, so it can be run unconditionally from a build script.
++"""
++import os
++import re
++import sys
++
++NAMES_REL = "generators/boom/src/main/resources/csrc/SimTMACounterDump.cc"
++
++EMPTY = "// This design instantiates no SimTMACounterDump; nothing to generate.\n"
++
++
++def split_args(decl):
++    """Split a parameter list on commas that are not inside parentheses.
++    `unsigned _BitInt(64)` contains a comma-free paren group, but guard anyway.
++    """
++    out, depth, cur = [], 0, ""
++    for ch in decl:
++        if ch == "(":
++            depth += 1
++        elif ch == ")":
++            depth -= 1
++        if ch == "," and depth == 0:
++            out.append(cur.strip())
++            cur = ""
++        else:
++            cur += ch
++    if cur.strip():
++        out.append(cur.strip())
++    return out
++
++
++def read_counter_names(chipyard_root):
++    """Pull counter_names[] out of the DPI implementation, or return []."""
++    if not chipyard_root:
++        return []
++    path = os.path.join(chipyard_root, NAMES_REL)
++    try:
++        src = open(path).read()
++    except OSError:
++        print("gen_tma_shim: no %s; falling back to positional names" % path)
++        return []
++    m = re.search(r"counter_names\s*\[[^\]]*\]\s*=\s*\{(.*?)\}\s*;", src, re.S)
++    if not m:
++        print("gen_tma_shim: could not parse counter_names[] in %s" % path)
++        return []
++    body = re.sub(r"//[^\n]*", "", m.group(1))
++    return re.findall(r'"((?:[^"\\]|\\.)*)"', body)
++
++
++def main():
++    if len(sys.argv) not in (3, 4):
++        sys.exit("usage: gen_tma_shim.py <TestHarness.h> <out.cpp> [<chipyard-root>]")
++    header, out_path = sys.argv[1], sys.argv[2]
++    chipyard_root = sys.argv[3] if len(sys.argv) == 4 else os.environ.get("CHIPYARD")
++
++    src = open(header).read()
++    m = re.search(r"^void SimTMACounterDump\((.*?)\);", src, re.M | re.S)
++    if not m:
++        open(out_path, "w").write(EMPTY)
++        print("gen_tma_shim: no SimTMACounterDump in this design")
++        return
++
++    args = split_args(m.group(1))
++    # 2 parameters + reset + N counters.
++    if len(args) < 4:
++        sys.exit(
++            "gen_tma_shim: SimTMACounterDump has %d arguments, expected at least "
++            "4 (NUM_COUNTERS, TILE_ID, reset, counters...).\n"
++            "The port bundle differs from the one this shim knows how to map "
++            "positionally; update gen_tma_shim.py.\n"
++            "declaration: void SimTMACounterDump(%s);" % (len(args), m.group(1)))
++
++    names_pos = ["NUM_COUNTERS", "TILE_ID", "reset"] + \
++                ["c%d" % i for i in range(len(args) - 3)]
++    typed = []
++    for arg, name in zip(args, names_pos):
++        t = re.sub(r"\s*\b_\d+\s*$", "", arg).strip()
++        if "&" in t:
++            sys.exit("gen_tma_shim: SimTMACounterDump has a by-reference argument "
++                     "(%s); this blackbox is expected to be sink-only." % arg)
++        typed.append((t, name))
++
++    n_ctr = len(args) - 3
++    for t, name in typed[:2]:
++        if t != "int":
++            sys.exit("gen_tma_shim: expected the first two arguments to be int "
++                     "parameters (NUM_COUNTERS, TILE_ID), got '%s'." % t)
++
++    if n_ctr > 256:
++        sys.exit("gen_tma_shim: design has %d counters, above GSIM_TMA_MAX_COUNTERS "
++                 "(256). Raise it in gsim_tma.h." % n_ctr)
++
++    ctr_names = read_counter_names(chipyard_root)
++    if ctr_names and len(ctr_names) != n_ctr:
++        print("gen_tma_shim: WARNING: design has %d counters but the DPI name "
++              "table has %d; extra counters print positionally"
++              % (n_ctr, len(ctr_names)))
++
++    sig = ",\n    ".join("%s %s" % (t, n) for t, n in typed)
++    stores = "\n".join("  row[%d] = (uint64_t)c%d;" % (i, i) for i in range(n_ctr))
++
++    if ctr_names:
++        names_block = (
++            "static const char *const kCounterNames[] = {\n" +
++            "".join('    "%s",\n' % n for n in ctr_names) +
++            "};\n"
++            "static const int kNumCounterNames =\n"
++            "    (int)(sizeof(kCounterNames) / sizeof(kCounterNames[0]));\n\n"
++            "// Registered before main(), so a dump on any exit path has names.\n"
++            "namespace {\n"
++            "struct NameRegistrar {\n"
++            "  NameRegistrar() { gsim_tma_set_names(kCounterNames, kNumCounterNames); }\n"
++            "};\n"
++            "NameRegistrar g_name_registrar;\n"
++            "}  // namespace\n\n")
++    else:
++        names_block = "// No name table available; the dump falls back to positional names.\n\n"
++
++    body = """// GENERATED by gen_tma_shim.py -- do not edit.
++//
++// Signature taken verbatim from the model header gsim emitted for this design,
++// so it matches however many counters this config wired up ({n_ctr} here).
++// Forwards into the storage in gsim_tma.cpp, which gsim_runtime.cpp prints at
++// exit under --dump-tma.
++
++#include <cstdint>
++#include "gsim_tma.h"
++
++{names_block}void SimTMACounterDump(
++    {sig}) {{
++  // Parity with SimTMACounterDump.v, which guards its DPI stores on !reset.
++  if (reset) return;
++  // The port count is ground truth; NUM_COUNTERS is the design's own claim and
++  // is only cross-checked. One call per tile per step, then plain stores -- the
++  // DPI path instead makes one call per counter per cycle.
++  (void)NUM_COUNTERS;
++  uint64_t *row = gsim_tma_row(TILE_ID, {n_ctr});
++  if (row == nullptr) return;
++{stores}
++}}
++""".format(n_ctr=n_ctr, names_block=names_block, sig=sig, stores=stores)
++
++    open(out_path, "w").write(body)
++    print("gen_tma_shim: %d counters, %d names, reset type = %s"
++          % (n_ctr, len(ctr_names), typed[2][0]))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/emu/chipyard/gsim_chipyard_blackboxes.cpp b/emu/chipyard/gsim_chipyard_blackboxes.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b222c3f28410680f1109851b5b1cec4425fa37a
+--- /dev/null
++++ b/emu/chipyard/gsim_chipyard_blackboxes.cpp
+@@ -0,0 +1,132 @@
++// Host-side implementations of the non-memory Chipyard blackboxes that gsim
++// turns into C function calls.
++//
++// gsim emits one C function per extmodule `defname` and calls it every step().
++// A Chipyard TestHarness instantiates several blackboxes beyond SimDRAM/SimTSI,
++// and the emulator will not link without all of them.  Verilator gets these
++// from the vsrc/*.v models; this file supplies equivalent behaviour.
++//
++// Argument order is gsim's: parameters first (alphabetical by FIRRTL name),
++// then all inputs, then all outputs by reference.  Clock inputs are absorbed
++// into the extmodule's clock and do not appear.  Clock *outputs* do appear (as
++// by-reference outputs) but are not registered, so they carry no __EXTRAW
++// suffix at the call site.
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace {
++
++// plusarg_reader needs the command line, but gsim calls these functions
++// directly without any init hook, so recover argv from /proc/self/cmdline.
++const std::vector<std::string> &command_line() {
++  static std::vector<std::string> args = [] {
++    std::vector<std::string> out;
++    FILE *f = std::fopen("/proc/self/cmdline", "rb");
++    if (!f) return out;
++    std::string cur;
++    int c;
++    while ((c = std::fgetc(f)) != EOF) {
++      if (c == '\0') {
++        if (!cur.empty()) out.push_back(cur);
++        cur.clear();
++      } else {
++        cur.push_back(static_cast<char>(c));
++      }
++    }
++    if (!cur.empty()) out.push_back(cur);
++    std::fclose(f);
++    return out;
++  }();
++  return args;
++}
++
++}  // namespace
++
++// ── Clock source ────────────────────────────────────────────────────────────
++// ClockSourceAtFreqMHz(PERIOD, power, gate, clk).  gsim has no notion of time
++// between step()s -- step() *is* the edge -- so the generated frequency is
++// irrelevant; the output just reports whether the clock is running.
++void ClockSourceAtFreqMHz(int PERIOD, uint8_t power, uint8_t gate,
++                          uint8_t &clk) {
++  (void)PERIOD;
++  clk = (power && !gate) ? 1 : 0;
++}
++
++// ── Clock gate ──────────────────────────────────────────────────────────────
++// EICG_wrapper(test_en, en, out).  The clock input is absorbed into the
++// extmodule clock, so this reduces to the enable term.
++void EICG_wrapper(uint8_t test_en, uint8_t en, uint8_t &out) {
++  out = (en || test_en) ? 1 : 0;
++}
++
++// ── IO cells ────────────────────────────────────────────────────────────────
++void GenericDigitalInIOCell(uint8_t pad, uint8_t ie, uint8_t &i) {
++  i = ie ? pad : 0;
++}
++
++void GenericDigitalOutIOCell(uint8_t o, uint8_t oe, uint8_t &pad) {
++  pad = oe ? o : 0;
++}
++
++// plusarg_reader is provided by gsim_runtime.cpp (returns the compiled-in
++// default). Not duplicated here.
++
++// ── SimJTAG ─────────────────────────────────────────────────────────────────
++// Tied off: no debugger attached.  TRSTn is held de-asserted (high) and the
++// JTAG clock is parked, matching gsim's stock stub for other designs.
++void SimJTAG(int param, uint8_t reset, uint8_t tdo_data, uint8_t tdo_driven,
++             uint8_t enable, uint8_t init_done, uint8_t &TRSTn, uint8_t &TCK,
++             uint8_t &TMS, uint8_t &TDI, uint32_t &jtag_exit) {
++  (void)param; (void)reset; (void)tdo_data; (void)tdo_driven;
++  (void)enable; (void)init_done;
++  TRSTn = 1;
++  TCK = 0;
++  TMS = 0;
++  TDI = 0;
++  jtag_exit = 0;
++}
++
++// ── SimUART ─────────────────────────────────────────────────────────────────
++// Sink for the DUT's UART: always ready, echo transmitted bytes to stdout,
++// never inject input.  (The primary console for these tests is HTIF, not UART.)
++void SimUART(int uartno, int forcePty, uint8_t reset, uint8_t serial_in_ready,
++             uint8_t serial_out_valid, uint8_t serial_out_bits,
++             uint8_t &serial_in_valid, uint8_t &serial_in_bits,
++             uint8_t &serial_out_ready) {
++  (void)uartno; (void)forcePty; (void)serial_in_ready;
++
++  serial_in_valid = 0;
++  serial_in_bits = 0;
++  serial_out_ready = 1;
++
++  if (!reset && serial_out_valid) {
++    std::fputc(static_cast<int>(serial_out_bits), stdout);
++    std::fflush(stdout);
++  }
++}
++
++// ── SimBlockDevice ──────────────────────────────────────────────────────────
++// Tied off: no backing image attached, so the device advertises zero sectors
++// and never accepts a request or produces a response. Matches testchipip's
++// behaviour when no +blkdev= image is given.
++void SimBlockDevice(int ntags, uint8_t reset,
++                    uint8_t req_valid, uint8_t req_write, uint32_t req_offset,
++                    uint32_t req_len, uint8_t req_tag,
++                    uint8_t data_valid, uint64_t data_data, uint8_t data_tag,
++                    uint8_t resp_ready,
++                    uint8_t &req_ready, uint8_t &data_ready,
++                    uint8_t &resp_valid, uint64_t &resp_data,
++                    uint8_t &resp_tag, uint32_t &nsectors,
++                    uint32_t &max_req_len) {
++  (void)ntags; (void)reset; (void)req_valid; (void)req_write;
++  (void)req_offset; (void)req_len; (void)req_tag; (void)data_valid;
++  (void)data_data; (void)data_tag; (void)resp_ready;
++  req_ready = 0; data_ready = 0;
++  resp_valid = 0; resp_data = 0; resp_tag = 0;
++  nsectors = 0; max_req_len = 0;
++}
+diff --git a/emu/chipyard/gsim_runtime.cpp b/emu/chipyard/gsim_runtime.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..203531a37b2e65cd4db864829cc78fc3bf5b00e0
+--- /dev/null
++++ b/emu/chipyard/gsim_runtime.cpp
+@@ -0,0 +1,810 @@
++// Default GSIM host runtime for Chipyard TestHarness designs.
++//
++// It loads a flat image or ELF64 RISC-V payload into SimAXIMem, implements
++// testchipip's SimTSI black box, observes the standard success-exit signal,
++// and enforces an optional target-cycle limit. Designs with a different
++// memory layout or host interface should pass their own runtime source to
++// GsimBuildNode.
++//
++// When the model is compiled with --emit-vcd-support (GSIM_VCD_SUPPORT is
++// defined in the generated header), this runtime can dump VCD waveforms
++// controlled by CLI flags, a config file, or both.
++
++#include <cerrno>
++#include <cinttypes>
++#include <csignal>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <elf.h>
++#include <fcntl.h>
++#include <fstream>
++#include <getopt.h>
++#include <map>
++#include <memory>
++#include <sstream>
++#include <string>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <vector>
++
++#include DUT_HEADER
++#include "testchip_tsi.h"
++
++#include "gsim_tma.h"
++
++#ifdef CHIA_GSIM_SIMDRAM
++// Designs elaborated with WithBlackBoxSimMem have no model-side DRAM array;
++// memory lives in the SimDRAM adapter's mmap'd backing store instead.
++#include "gsim_simdram.h"
++#endif
++
++#ifndef CHIA_GSIM_DUT_MEMORY
++#define CHIA_GSIM_DUT_MEMORY mem$srams$mem
++#endif
++
++// CHIA_GSIM_DUT_EXIT: optional RTL exit signal.  When defined (non-empty),
++// the runtime polls this member each cycle.  When the model lacks such a
++// signal, define CHIA_GSIM_NO_RTL_EXIT and the runtime falls back to
++// polling the HTIF tohost address in DRAM.
++#if !defined(CHIA_GSIM_NO_RTL_EXIT) && !defined(CHIA_GSIM_DUT_EXIT)
++#define CHIA_GSIM_DUT_EXIT success_exit_sim$exit
++#endif
++
++#ifndef CHIA_GSIM_DRAM_BASE
++#define CHIA_GSIM_DRAM_BASE 0x80000000ULL
++#endif
++
++// Commit PC macros for temporal windowing.  Set via -D flags by GsimBuildNode.
++// CHIA_GSIM_COMMIT_SLOTS: number of superscalar commit slots to monitor.
++// CHIA_GSIM_COMMIT_PC_<i>: model member for slot i's committed PC.
++// CHIA_GSIM_COMMIT_VALID_<i>: model member for slot i's commit-valid bit.
++#ifndef CHIA_GSIM_COMMIT_SLOTS
++#define CHIA_GSIM_COMMIT_SLOTS 0
++#endif
++
++namespace {
++
++constexpr uint64_t kDefaultCycleLimit = 250000000ULL;
++constexpr int kMaxWaveWindows = 64;
++volatile std::sig_atomic_t interrupted = 0;
++int fesvr_argc = 0;
++char **fesvr_argv = nullptr;
++std::map<int, std::unique_ptr<testchip_tsi_t>> tsis;
++
++// ── Wave-window state ────────────────────────────────────────────────────────
++
++struct WaveWindow {
++  uint64_t trigger_pc;
++  int trigger_n;
++  int dump_cyc;
++  int hit_count;
++  int remaining_cyc;
++  bool armed;
++  bool active;
++};
++
++struct VcdConfig {
++  std::string vcd_path;
++  bool dump_all = false;
++  std::vector<WaveWindow> windows;
++};
++
++// ── Program loading ──────────────────────────────────────────────────────────
++
++struct MappedProgram {
++  int fd = -1;
++  size_t size = 0;
++  const unsigned char *data = nullptr;
++
++  MappedProgram() = default;
++  MappedProgram(const MappedProgram &) = delete;
++  MappedProgram &operator=(const MappedProgram &) = delete;
++  MappedProgram(MappedProgram &&other) noexcept
++      : fd(other.fd), size(other.size), data(other.data) {
++    other.fd = -1;
++    other.size = 0;
++    other.data = nullptr;
++  }
++
++  ~MappedProgram() {
++    if (data != nullptr) munmap(const_cast<unsigned char *>(data), size);
++    if (fd >= 0) close(fd);
++  }
++};
++
++[[noreturn]] void fail(const char *path, const char *message) {
++  std::fprintf(stderr, "%s: %s\n", path, message);
++  std::exit(2);
++}
++
++MappedProgram map_program(const char *path) {
++  MappedProgram program;
++  program.fd = open(path, O_RDONLY);
++  if (program.fd < 0) {
++    std::fprintf(stderr, "%s: %s\n", path, std::strerror(errno));
++    std::exit(2);
++  }
++  struct stat status {};
++  if (fstat(program.fd, &status) != 0 || status.st_size <= 0)
++    fail(path, "cannot stat an empty target image");
++  program.size = static_cast<size_t>(status.st_size);
++  void *mapping = mmap(nullptr, program.size, PROT_READ, MAP_PRIVATE,
++                       program.fd, 0);
++  if (mapping == MAP_FAILED) fail(path, "cannot map target image");
++  program.data = static_cast<const unsigned char *>(mapping);
++  return program;
++}
++
++bool range_inside(size_t image_size, uint64_t offset, uint64_t bytes) {
++  return offset <= image_size && bytes <= image_size - offset;
++}
++
++#ifndef CHIA_GSIM_SIMDRAM
++void load_program(DUT_NAME *model, const MappedProgram &program,
++                  const char *path) {
++  unsigned char *memory =
++      reinterpret_cast<unsigned char *>(&model->CHIA_GSIM_DUT_MEMORY);
++  constexpr uint64_t memory_bytes = sizeof(model->CHIA_GSIM_DUT_MEMORY);
++
++  if (program.size < sizeof(Elf64_Ehdr) ||
++      std::memcmp(program.data, ELFMAG, SELFMAG) != 0) {
++    if (program.size > memory_bytes) fail(path, "flat image exceeds DRAM");
++    std::memcpy(memory, program.data, program.size);
++    return;
++  }
++
++  const auto *header = reinterpret_cast<const Elf64_Ehdr *>(program.data);
++  if (header->e_ident[EI_CLASS] != ELFCLASS64 ||
++      header->e_ident[EI_DATA] != ELFDATA2LSB ||
++      header->e_machine != EM_RISCV ||
++      header->e_phentsize != sizeof(Elf64_Phdr) ||
++      !range_inside(program.size, header->e_phoff,
++                    static_cast<uint64_t>(header->e_phnum) *
++                        sizeof(Elf64_Phdr)))
++    fail(path, "expected a valid little-endian ELF64 RISC-V image");
++
++  const auto *segments = reinterpret_cast<const Elf64_Phdr *>(
++      program.data + header->e_phoff);
++  for (uint16_t index = 0; index < header->e_phnum; ++index) {
++    const Elf64_Phdr &segment = segments[index];
++    if (segment.p_type != PT_LOAD) continue;
++    const uint64_t address = segment.p_paddr != 0 ? segment.p_paddr
++                                                   : segment.p_vaddr;
++    if (address < CHIA_GSIM_DRAM_BASE || segment.p_filesz > segment.p_memsz ||
++        !range_inside(program.size, segment.p_offset, segment.p_filesz))
++      fail(path, "invalid ELF load segment");
++    const uint64_t offset = address - CHIA_GSIM_DRAM_BASE;
++    if (offset > memory_bytes || segment.p_memsz > memory_bytes - offset)
++      fail(path, "ELF load segment exceeds DRAM");
++    std::memset(memory + offset, 0, segment.p_memsz);
++    std::memcpy(memory + offset, program.data + segment.p_offset,
++                segment.p_filesz);
++  }
++}
++#endif  // !CHIA_GSIM_SIMDRAM
++
++uint64_t find_tohost_addr(const MappedProgram &program) {
++  if (program.size < sizeof(Elf64_Ehdr) ||
++      std::memcmp(program.data, ELFMAG, SELFMAG) != 0)
++    return 0;
++  const auto *hdr = reinterpret_cast<const Elf64_Ehdr *>(program.data);
++  if (hdr->e_shentsize != sizeof(Elf64_Shdr) || hdr->e_shnum == 0)
++    return 0;
++  if (!range_inside(program.size, hdr->e_shoff,
++                    static_cast<uint64_t>(hdr->e_shnum) * sizeof(Elf64_Shdr)))
++    return 0;
++  const auto *sections = reinterpret_cast<const Elf64_Shdr *>(
++      program.data + hdr->e_shoff);
++  for (uint16_t i = 0; i < hdr->e_shnum; ++i) {
++    if (sections[i].sh_type != SHT_SYMTAB) continue;
++    if (!range_inside(program.size, sections[i].sh_offset, sections[i].sh_size))
++      continue;
++    const auto *syms = reinterpret_cast<const Elf64_Sym *>(
++        program.data + sections[i].sh_offset);
++    size_t nsyms = sections[i].sh_size / sizeof(Elf64_Sym);
++    uint32_t strtab_idx = sections[i].sh_link;
++    if (strtab_idx >= hdr->e_shnum) continue;
++    const Elf64_Shdr &strtab_sec = sections[strtab_idx];
++    if (!range_inside(program.size, strtab_sec.sh_offset, strtab_sec.sh_size))
++      continue;
++    const char *strtab = reinterpret_cast<const char *>(
++        program.data + strtab_sec.sh_offset);
++    for (size_t j = 0; j < nsyms; ++j) {
++      if (syms[j].st_name < strtab_sec.sh_size &&
++          std::strcmp(strtab + syms[j].st_name, "tohost") == 0)
++        return syms[j].st_value;
++    }
++  }
++  return 0;
++}
++
++void set_fesvr_args(const char *simulator, const char *target, bool serial_load,
++                    std::vector<std::string> *storage,
++                    std::vector<char *> *pointers) {
++  storage->assign({simulator, target});
++  if (!serial_load) storage->push_back(std::string("+loadmem=") + target);
++  pointers->clear();
++  for (std::string &argument : *storage) pointers->push_back(argument.data());
++  fesvr_argc = static_cast<int>(pointers->size());
++  fesvr_argv = pointers->data();
++}
++
++void signal_handler(int) { interrupted = 1; }
++
++// ── Argument parsing ─────────────────────────────────────────────────────────
++
++enum LongOpt {
++  OPT_CYCLES = 256,
++  OPT_VCD,
++  OPT_CONFIG,
++  OPT_WF_DUMP_ALL,
++  OPT_RESET_CYCLES,
++  OPT_SERIAL_LOAD,
++  OPT_INSTS,
++  OPT_DUMP_TMA,
++  // Wave-window options use dynamic IDs based on slot index (see below).
++};
++
++// Dynamic option IDs for --wf-pc-N, --wf-cyc-N, --wf-n-N.
++// Encoded as base + slot * 3 + {0=pc, 1=cyc, 2=n}.
++constexpr int kWfOptBase = 512;
++constexpr int kWfPc  = 0;
++constexpr int kWfCyc = 1;
++constexpr int kWfN   = 2;
++
++struct ParsedArgs {
++  const char *elf_path = nullptr;
++  uint64_t cycle_limit = kDefaultCycleLimit;
++  // Cycles to hold reset before the counted run. Matching a Verilator
++  // reference means setting this to that harness's reset length expressed in
++  // *base-domain* cycles -- for Chipyard, RESET_DELAY / chip-clock-period
++  // (777.7ns / 2ns -> 389). It matters beyond settling: it sets the phase of
++  // every slower clock domain at reset release, which with a stateful DRAM
++  // timing model shifts page hits and moves total cycles by ~2%.
++  int reset_cycles = 10;
++  // The default direct preload keeps normal GSIM runs fast. This opt-in mode
++  // instead makes FESVR transfer the ELF through the modeled SerialTL path.
++  bool serial_load = false;
++  // Stop after this many committed instructions (0 = no limit). Counted by
++  // summing the commit-valid bits the CHIA_GSIM_COMMIT_* macros bind, so it
++  // needs a model built with those bindings.
++  uint64_t inst_limit = 0;
++  // Print the BOOM TMA counters at exit, whichever exit path is taken.
++  bool dump_tma = false;
++  VcdConfig vcd;
++  // Temporary per-window storage during parsing (indexed by slot).
++  uint64_t wf_pc[kMaxWaveWindows] = {};
++  int wf_cyc[kMaxWaveWindows] = {};
++  int wf_n[kMaxWaveWindows] = {};
++  bool wf_set[kMaxWaveWindows] = {};
++};
++
++static std::vector<struct option> build_option_table() {
++  std::vector<struct option> table = {
++    {"cycles",      required_argument, nullptr, OPT_CYCLES},
++    {"vcd",         required_argument, nullptr, OPT_VCD},
++    {"config",      required_argument, nullptr, OPT_CONFIG},
++    {"wf-dump-all", no_argument,       nullptr, OPT_WF_DUMP_ALL},
++    {"reset-cycles", required_argument, nullptr, OPT_RESET_CYCLES},
++    {"serial-load",  no_argument,       nullptr, OPT_SERIAL_LOAD},
++    {"insts",        required_argument, nullptr, OPT_INSTS},
++    {"dump-tma",     no_argument,       nullptr, OPT_DUMP_TMA},
++  };
++  for (int i = 0; i < kMaxWaveWindows; i++) {
++    std::string pc_name  = "wf-pc-"  + std::to_string(i);
++    std::string cyc_name = "wf-cyc-" + std::to_string(i);
++    std::string n_name   = "wf-n-"   + std::to_string(i);
++    // strdup: leaked intentionally — lives for the process lifetime.
++    table.push_back({strdup(pc_name.c_str()),  required_argument, nullptr, kWfOptBase + i * 3 + kWfPc});
++    table.push_back({strdup(cyc_name.c_str()), required_argument, nullptr, kWfOptBase + i * 3 + kWfCyc});
++    table.push_back({strdup(n_name.c_str()),   required_argument, nullptr, kWfOptBase + i * 3 + kWfN});
++  }
++  table.push_back({nullptr, 0, nullptr, 0});
++  return table;
++}
++
++static void parse_options(int argc, char **argv, ParsedArgs &args,
++                          const std::vector<struct option> &table) {
++  optind = 1;  // reset getopt state for re-entrant calls (config file)
++  int opt;
++  int longidx;
++  while ((opt = getopt_long(argc, argv, "", table.data(), &longidx)) != -1) {
++    if (opt == OPT_CYCLES) {
++      args.cycle_limit = std::strtoull(optarg, nullptr, 0);
++    } else if (opt == OPT_VCD) {
++      args.vcd.vcd_path = optarg;
++    } else if (opt == OPT_RESET_CYCLES) {
++      args.reset_cycles = std::atoi(optarg);
++    } else if (opt == OPT_SERIAL_LOAD) {
++      args.serial_load = true;
++    } else if (opt == OPT_INSTS) {
++      args.inst_limit = std::strtoull(optarg, nullptr, 0);
++    } else if (opt == OPT_DUMP_TMA) {
++      args.dump_tma = true;
++    } else if (opt == OPT_WF_DUMP_ALL) {
++      args.vcd.dump_all = true;
++    } else if (opt == OPT_CONFIG) {
++      // Handled after the main parse pass.
++    } else if (opt >= kWfOptBase) {
++      int encoded = opt - kWfOptBase;
++      int slot = encoded / 3;
++      int field = encoded % 3;
++      if (slot < kMaxWaveWindows) {
++        args.wf_set[slot] = true;
++        if (field == kWfPc) {
++          args.wf_pc[slot] = std::strtoull(optarg, nullptr, 16);
++        } else if (field == kWfCyc) {
++          args.wf_cyc[slot] = std::atoi(optarg);
++        } else {
++          args.wf_n[slot] = std::atoi(optarg);
++        }
++      }
++    } else if (opt == '?') {
++      std::fprintf(stderr, "unknown option\n");
++      std::exit(2);
++    }
++  }
++}
++
++static void parse_config_file(const char *path, ParsedArgs &args,
++                              const std::vector<struct option> &table) {
++  std::ifstream ifs(path);
++  if (!ifs.is_open()) {
++    std::fprintf(stderr, "cannot open config file: %s\n", path);
++    std::exit(2);
++  }
++  std::vector<std::string> tokens;
++  tokens.push_back("gsim");  // argv[0] placeholder
++  std::string line;
++  while (std::getline(ifs, line)) {
++    // Strip leading whitespace.
++    size_t start = line.find_first_not_of(" \t");
++    if (start == std::string::npos || line[start] == '#') continue;
++    line = line.substr(start);
++    // Split on whitespace.
++    std::istringstream iss(line);
++    std::string tok;
++    while (iss >> tok) tokens.push_back(tok);
++  }
++  // Build argv from tokens.
++  std::vector<char *> argv_vec;
++  for (auto &t : tokens) argv_vec.push_back(t.data());
++  parse_options(static_cast<int>(argv_vec.size()), argv_vec.data(), args, table);
++}
++
++static void finalize_wave_windows(ParsedArgs &args) {
++  for (int i = 0; i < kMaxWaveWindows; i++) {
++    if (!args.wf_set[i]) continue;
++    WaveWindow w;
++    w.trigger_pc = args.wf_pc[i];
++    w.trigger_n = args.wf_n[i] > 0 ? args.wf_n[i] : 1;
++    w.dump_cyc = args.wf_cyc[i];
++    w.hit_count = 0;
++    w.remaining_cyc = w.dump_cyc;
++    w.armed = true;
++    w.active = false;
++    args.vcd.windows.push_back(w);
++  }
++}
++
++// ── Commit PC access helpers ─────────────────────────────────────────────────
++
++#if CHIA_GSIM_COMMIT_SLOTS > 0
++// The accessors below have a case per slot up to this cap. A slot past it
++// would read as never committing, silently undercounting --insts.
++#if CHIA_GSIM_COMMIT_SLOTS > 8
++#error "CHIA_GSIM_COMMIT_SLOTS > 8: add cases to get_commit_pc/get_commit_valid"
++#endif
++#if CHIA_GSIM_COMMIT_SLOTS > 0 && !defined(CHIA_GSIM_COMMIT_VALID_0)
++#error "CHIA_GSIM_COMMIT_VALID_0 is not defined"
++#endif
++#if CHIA_GSIM_COMMIT_SLOTS > 1 && !defined(CHIA_GSIM_COMMIT_VALID_1)
++#error "CHIA_GSIM_COMMIT_VALID_1 is not defined"
++#endif
++#if CHIA_GSIM_COMMIT_SLOTS > 2 && !defined(CHIA_GSIM_COMMIT_VALID_2)
++#error "CHIA_GSIM_COMMIT_VALID_2 is not defined"
++#endif
++#if CHIA_GSIM_COMMIT_SLOTS > 3 && !defined(CHIA_GSIM_COMMIT_VALID_3)
++#error "CHIA_GSIM_COMMIT_VALID_3 is not defined"
++#endif
++#if CHIA_GSIM_COMMIT_SLOTS > 4 && !defined(CHIA_GSIM_COMMIT_VALID_4)
++#error "CHIA_GSIM_COMMIT_VALID_4 is not defined"
++#endif
++#if CHIA_GSIM_COMMIT_SLOTS > 5 && !defined(CHIA_GSIM_COMMIT_VALID_5)
++#error "CHIA_GSIM_COMMIT_VALID_5 is not defined"
++#endif
++#if CHIA_GSIM_COMMIT_SLOTS > 6 && !defined(CHIA_GSIM_COMMIT_VALID_6)
++#error "CHIA_GSIM_COMMIT_VALID_6 is not defined"
++#endif
++#if CHIA_GSIM_COMMIT_SLOTS > 7 && !defined(CHIA_GSIM_COMMIT_VALID_7)
++#error "CHIA_GSIM_COMMIT_VALID_7 is not defined"
++#endif
++
++static inline uint64_t get_commit_pc(DUT_NAME *m, int slot) {
++  switch (slot) {
++#ifdef CHIA_GSIM_COMMIT_PC_0
++    case 0: return (uint64_t)m->CHIA_GSIM_COMMIT_PC_0;
++#endif
++#ifdef CHIA_GSIM_COMMIT_PC_1
++    case 1: return (uint64_t)m->CHIA_GSIM_COMMIT_PC_1;
++#endif
++#ifdef CHIA_GSIM_COMMIT_PC_2
++    case 2: return (uint64_t)m->CHIA_GSIM_COMMIT_PC_2;
++#endif
++#ifdef CHIA_GSIM_COMMIT_PC_3
++    case 3: return (uint64_t)m->CHIA_GSIM_COMMIT_PC_3;
++#endif
++#ifdef CHIA_GSIM_COMMIT_PC_4
++    case 4: return (uint64_t)m->CHIA_GSIM_COMMIT_PC_4;
++#endif
++#ifdef CHIA_GSIM_COMMIT_PC_5
++    case 5: return (uint64_t)m->CHIA_GSIM_COMMIT_PC_5;
++#endif
++#ifdef CHIA_GSIM_COMMIT_PC_6
++    case 6: return (uint64_t)m->CHIA_GSIM_COMMIT_PC_6;
++#endif
++#ifdef CHIA_GSIM_COMMIT_PC_7
++    case 7: return (uint64_t)m->CHIA_GSIM_COMMIT_PC_7;
++#endif
++    default: return 0;
++  }
++}
++
++static inline bool get_commit_valid(DUT_NAME *m, int slot) {
++  switch (slot) {
++#ifdef CHIA_GSIM_COMMIT_VALID_0
++    case 0: return m->CHIA_GSIM_COMMIT_VALID_0 != 0;
++#endif
++#ifdef CHIA_GSIM_COMMIT_VALID_1
++    case 1: return m->CHIA_GSIM_COMMIT_VALID_1 != 0;
++#endif
++#ifdef CHIA_GSIM_COMMIT_VALID_2
++    case 2: return m->CHIA_GSIM_COMMIT_VALID_2 != 0;
++#endif
++#ifdef CHIA_GSIM_COMMIT_VALID_3
++    case 3: return m->CHIA_GSIM_COMMIT_VALID_3 != 0;
++#endif
++#ifdef CHIA_GSIM_COMMIT_VALID_4
++    case 4: return m->CHIA_GSIM_COMMIT_VALID_4 != 0;
++#endif
++#ifdef CHIA_GSIM_COMMIT_VALID_5
++    case 5: return m->CHIA_GSIM_COMMIT_VALID_5 != 0;
++#endif
++#ifdef CHIA_GSIM_COMMIT_VALID_6
++    case 6: return m->CHIA_GSIM_COMMIT_VALID_6 != 0;
++#endif
++#ifdef CHIA_GSIM_COMMIT_VALID_7
++    case 7: return m->CHIA_GSIM_COMMIT_VALID_7 != 0;
++#endif
++    default: return false;
++  }
++}
++#endif  // CHIA_GSIM_COMMIT_SLOTS > 0
++
++}  // namespace
++
++// Argument order is gsim's: all inputs, then all outputs by reference.  Since
++// gsim began modelling extmodule outputs as registered state, the output leaves
++// are add_member()'d after every input, so they land at the end of the
++// signature rather than interleaved in FIRRTL declaration order.
++void SimTSI(int chip_id, uint8_t reset, uint8_t tsi_in_ready,
++            uint8_t tsi_out_valid, uint32_t tsi_out_bits,
++            uint8_t &tsi_in_valid, uint32_t &tsi_in_bits,
++            uint8_t &tsi_out_ready, uint32_t &exit) {
++  if (reset) {
++    tsi_in_valid = 0;
++    tsi_in_bits = 0;
++    tsi_out_ready = 0;
++    exit = 0;
++    return;
++  }
++  if (fesvr_argc == 0 || fesvr_argv == nullptr) std::abort();
++
++  auto &tsi = tsis[chip_id];
++  if (!tsi)
++    tsi = std::make_unique<testchip_tsi_t>(fesvr_argc, fesvr_argv, true);
++
++  tsi->tick(tsi_out_valid, tsi_out_bits, tsi_in_ready);
++  tsi->switch_to_host();
++  tsi_in_valid = tsi->in_valid();
++  tsi_in_bits = tsi->in_bits();
++  tsi_out_ready = tsi->out_ready();
++  exit = tsi->done() ? static_cast<uint32_t>(tsi->exit_code() << 1 | 1) : 0;
++}
++
++// gsim emits one overload per output width in use by the design.
++void plusarg_reader(int default_value, const char *, int, uint8_t &out) {
++  out = static_cast<uint8_t>(default_value);
++}
++
++void plusarg_reader(int default_value, const char *, int, unsigned int &out) {
++  out = static_cast<unsigned int>(default_value);
++}
++
++int main(int argc, char **argv) {
++  // Build the option table once.
++  auto table = build_option_table();
++  ParsedArgs args;
++
++  // First pass: find --config so we can load it before the main parse.
++  const char *config_path = nullptr;
++  for (int i = 1; i < argc; i++) {
++    if (std::strncmp(argv[i], "--config=", 9) == 0) {
++      config_path = argv[i] + 9;
++    } else if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
++      config_path = argv[++i];
++    }
++  }
++  if (config_path) {
++    parse_config_file(config_path, args, table);
++  }
++
++  // Main CLI parse (overrides config file values).
++  parse_options(argc, argv, args, table);
++
++  // The ELF path is the first non-option argument.
++  // Positional args, skipping Verilator-style plusargs (+dramsim, +loadmem=...)
++  // which getopt leaves interleaved with the real operands.
++  for (int i = optind; i < argc; i++) {
++    if (argv[i][0] == '+') continue;
++    if (args.elf_path == nullptr) {
++      args.elf_path = argv[i];
++    } else if (args.cycle_limit == kDefaultCycleLimit) {
++      // Legacy: a second positional arg is the cycle limit.
++      args.cycle_limit = std::strtoull(argv[i], nullptr, 0);
++    }
++  }
++
++  if (args.elf_path == nullptr) {
++    std::fprintf(stderr,
++        "usage: %s [options] <riscv-elf>\n"
++        "options:\n"
++        "  --cycles <N>          Cycle limit (default 250M)\n"
++        "  --vcd <file>          VCD output path\n"
++        "  --config <file>       Config file (one flag per line)\n"
++        "  --wf-dump-all         Dump VCD for entire run\n"
++        "  --reset-cycles <N>    Cycles to hold reset before counting (default 10)\n"
++        "  --insts <N>           Stop after N committed instructions\n"
++        "  --dump-tma            Print BOOM TMA counters at exit\n"
++        "  --serial-load         Load the ELF through SerialTL instead of direct memory preload\n"
++        "  --wf-pc-<i> <hex>     Wave window i: trigger PC (bare hex)\n"
++        "  --wf-cyc-<i> <N>      Wave window i: dump cycles\n"
++        "  --wf-n-<i> <N>        Wave window i: trigger on Nth hit\n",
++        argv[0]);
++    return 2;
++  }
++
++  finalize_wave_windows(args);
++
++  if (args.dump_tma) gsim_tma_enable();
++
++#if CHIA_GSIM_COMMIT_SLOTS == 0
++  // Refuse rather than run to the cycle limit pretending the flag took effect.
++  if (args.inst_limit != 0) {
++    std::fprintf(stderr,
++        "--insts needs a model built with commit-slot bindings. Rebuild with\n"
++        "  EMU_CFLAGS_EXTRA='-DCHIA_GSIM_COMMIT_SLOTS=<n> \\\n"
++        "    -DCHIA_GSIM_COMMIT_VALID_0=<member> -DCHIA_GSIM_COMMIT_PC_0=<member> ...'\n"
++        "The member paths are design-specific; grep the generated model header.\n");
++    return 2;
++  }
++#endif
++
++  const uint64_t cycle_limit = args.cycle_limit;
++  MappedProgram program = map_program(args.elf_path);
++
++  std::vector<std::string> fesvr_storage;
++  std::vector<char *> fesvr_pointers;
++  set_fesvr_args(argv[0], args.elf_path, args.serial_load,
++                 &fesvr_storage, &fesvr_pointers);
++
++  std::unique_ptr<DUT_NAME> model = std::make_unique<DUT_NAME>();
++
++#ifdef CHIA_GSIM_SIMDRAM
++  // Memory belongs to the SimDRAM adapter, not the model.  Plusargs must be
++  // read before the first step(), which is when the first SimDRAM() call
++  // constructs the backing store and (given +loadmem) preloads the ELF.
++  gsim_simdram_parse_plusargs(argc, argv);
++#else
++  if (!args.serial_load) load_program(model.get(), program, args.elf_path);
++#endif
++
++  model->set_reset(1);
++  for (int cycle = 0; cycle < args.reset_cycles; ++cycle) model->step();
++  model->set_reset(0);
++
++  // tohost-based exit: find the tohost symbol and compute a pointer into DRAM.
++  volatile uint64_t *tohost_ptr = nullptr;
++#ifdef CHIA_GSIM_NO_RTL_EXIT
++  {
++    uint64_t tohost_addr = find_tohost_addr(program);
++#ifdef CHIA_GSIM_SIMDRAM
++    // The backing store is created by the first SimDRAM() call, which the
++    // reset steps above have already triggered.
++    uint64_t dram_base = 0;
++    size_t dram_size = 0;
++    unsigned char *mem = gsim_simdram_backing(&dram_base, &dram_size);
++    if (mem && tohost_addr >= dram_base) {
++      uint64_t offset = tohost_addr - dram_base;
++      if (offset + sizeof(uint64_t) <= dram_size) {
++        tohost_ptr = reinterpret_cast<volatile uint64_t *>(mem + offset);
++        std::fprintf(stderr, "tohost at 0x%" PRIx64 " (SimDRAM+0x%" PRIx64 ")\n",
++                     tohost_addr, offset);
++      }
++    }
++#else
++    if (tohost_addr >= CHIA_GSIM_DRAM_BASE) {
++      uint64_t offset = tohost_addr - CHIA_GSIM_DRAM_BASE;
++      if (offset + sizeof(uint64_t) <= sizeof(model->CHIA_GSIM_DUT_MEMORY)) {
++        unsigned char *mem =
++            reinterpret_cast<unsigned char *>(&model->CHIA_GSIM_DUT_MEMORY);
++        tohost_ptr = reinterpret_cast<volatile uint64_t *>(mem + offset);
++        std::fprintf(stderr, "tohost at 0x%" PRIx64 " (DRAM+0x%" PRIx64 ")\n",
++                     tohost_addr, offset);
++      }
++    }
++#endif
++    if (!tohost_ptr)
++      std::fprintf(stderr,
++                   "warning: tohost symbol not found; will run to cycle limit\n");
++  }
++#endif
++
++  // ── VCD setup ──────────────────────────────────────────────────────────────
++#ifdef GSIM_VCD_SUPPORT
++  FILE *vcd_fp = nullptr;
++  bool vcd_header_written = false;
++  bool vcd_enabled = !args.vcd.vcd_path.empty();
++
++  if (vcd_enabled) {
++    vcd_fp = std::fopen(args.vcd.vcd_path.c_str(), "w");
++    if (!vcd_fp) {
++      std::fprintf(stderr, "cannot open VCD file: %s\n",
++                   args.vcd.vcd_path.c_str());
++      return 2;
++    }
++    std::fprintf(stderr, "VCD: writing to %s", args.vcd.vcd_path.c_str());
++    if (args.vcd.dump_all)
++      std::fprintf(stderr, " (dump_all)");
++    else if (!args.vcd.windows.empty())
++      std::fprintf(stderr, " (%zu wave windows)", args.vcd.windows.size());
++    std::fprintf(stderr, "\n");
++  }
++#endif  // GSIM_VCD_SUPPORT
++
++  // ── Simulation loop ────────────────────────────────────────────────────────
++  std::signal(SIGINT, signal_handler);
++  std::signal(SIGTERM, signal_handler);
++
++  int exit_code = 124;
++  const char *exit_reason = "cycle limit";
++  uint64_t insts_retired = 0;
++  uint64_t cycles_run = 0;
++  for (uint64_t cycles = 1; cycles <= cycle_limit; ++cycles) {
++    cycles_run = cycles;
++    model->step();
++
++#if CHIA_GSIM_COMMIT_SLOTS > 0
++    // One commit scan per cycle, shared by the instruction limit and the VCD
++    // wave windows. It sits outside GSIM_VCD_SUPPORT because --insts has to
++    // work in a model built without waveform support -- and folding the two
++    // consumers together means the slots are read once, not twice.
++    for (int slot = 0; slot < CHIA_GSIM_COMMIT_SLOTS; slot++) {
++      if (!get_commit_valid(model.get(), slot)) continue;
++      insts_retired++;
++#ifdef GSIM_VCD_SUPPORT
++      if (vcd_enabled && !args.vcd.windows.empty()) {
++        const uint64_t pc = get_commit_pc(model.get(), slot);
++        for (auto &w : args.vcd.windows) {
++          if (w.armed && pc == w.trigger_pc) {
++            w.hit_count++;
++            if (w.hit_count >= w.trigger_n) {
++              w.armed = false;
++              w.active = true;
++              w.remaining_cyc = w.dump_cyc;
++            }
++          }
++        }
++      }
++#endif  // GSIM_VCD_SUPPORT
++    }
++#endif  // CHIA_GSIM_COMMIT_SLOTS > 0
++
++#ifndef CHIA_GSIM_NO_RTL_EXIT
++    {
++      const uint32_t encoded_exit = model->CHIA_GSIM_DUT_EXIT;
++      if ((encoded_exit & 1U) != 0) {
++        const uint32_t target_exit = encoded_exit >> 1;
++        std::fprintf(stderr,
++                     "target exit code %" PRIu32 " after %" PRIu64 " cycles\n",
++                     target_exit, cycles);
++        exit_code = static_cast<int>(target_exit);
++        exit_reason = "target exit";
++        break;
++      }
++    }
++#else
++    if (tohost_ptr) {
++      uint64_t tohost_val = *tohost_ptr;
++      if (tohost_val & 1ULL) {
++        uint64_t target_exit = tohost_val >> 1;
++        std::fprintf(stderr,
++                     "tohost exit code %" PRIu64 " after %" PRIu64 " cycles\n",
++                     target_exit, cycles);
++        exit_code = static_cast<int>(target_exit);
++        exit_reason = "tohost exit";
++        break;
++      }
++    }
++#endif
++
++#if CHIA_GSIM_COMMIT_SLOTS > 0
++    if (args.inst_limit != 0 && insts_retired >= args.inst_limit) {
++      std::fprintf(stderr,
++                   "instruction limit reached: %" PRIu64 " committed after %"
++                   PRIu64 " cycles\n", insts_retired, cycles);
++      exit_code = 0;
++      exit_reason = "instruction limit";
++      break;
++    }
++#endif
++
++    if (interrupted) {
++      std::fprintf(stderr, "GSIM interrupted after %" PRIu64 " cycles\n",
++                   cycles);
++      exit_code = 130;
++      exit_reason = "interrupt";
++      break;
++    }
++
++#ifdef GSIM_VCD_SUPPORT
++    if (vcd_enabled) {
++      bool any_active = args.vcd.dump_all;
++
++      // Window arming happens in the shared commit scan above.
++      // Check active windows.
++      for (auto &w : args.vcd.windows) {
++        if (w.active) {
++          any_active = true;
++          if (--w.remaining_cyc <= 0) w.active = false;
++        }
++      }
++
++      if (any_active) {
++        if (!vcd_header_written) {
++          model->vcd_write_header(vcd_fp);
++          vcd_header_written = true;
++        }
++        model->vcd_dump_values(vcd_fp, cycles);
++      }
++    }
++#endif  // GSIM_VCD_SUPPORT
++  }
++
++  if (exit_code == 124) {
++    std::fprintf(stderr,
++                 "target cycle limit reached after %" PRIu64 " cycles\n",
++                 cycles_run);
++  }
++
++#if CHIA_GSIM_COMMIT_SLOTS > 0
++  std::fprintf(stderr, "committed %" PRIu64 " instructions in %" PRIu64
++               " cycles (IPC %.3f)\n", insts_retired, cycles_run,
++               cycles_run ? static_cast<double>(insts_retired) / cycles_run : 0.0);
++#endif
++
++  // Before the VCD file is closed, and on every exit path -- this is the point
++  // of dumping from the driver rather than from RTL or a Verilog `final` block.
++  if (args.dump_tma) gsim_tma_dump(stderr, exit_reason);
++
++#ifdef GSIM_VCD_SUPPORT
++  if (vcd_fp) {
++    std::fclose(vcd_fp);
++    std::fprintf(stderr, "VCD: closed %s\n", args.vcd.vcd_path.c_str());
++  }
++#endif
++
++  return exit_code;
++}
+diff --git a/emu/chipyard/gsim_simdram.cpp b/emu/chipyard/gsim_simdram.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..92b7892e59c5303f71b0d0083d3e243098afe62d
+--- /dev/null
++++ b/emu/chipyard/gsim_simdram.cpp
+@@ -0,0 +1,238 @@
++// Host-side SimDRAM blackbox adapter for gsim.
++//
++// Chipyard's WithBlackBoxSimMem emits a `SimDRAM` extmodule per AXI4 memory
++// port.  Verilator binds it through SimDRAM.v + DPI-C (memory_init /
++// memory_tick); gsim instead compiles an extmodule into a direct C function
++// call, so this file provides that function and reuses testchipip's mm_t /
++// mm_dramsim2_t behind it.
++//
++// Generated signature (verified against gsim codegen for the SmallBoomV3Config
++// bundle: ADDR_BITS=32, DATA_BITS=64, ID_BITS=4).  Parameters come first, in
++// alphabetical order (firtool sorts them), followed by the port leaves in
++// FIRRTL declaration order -- reset, then aw, w, b, ar, r, each as
++// ready/valid/bits.  Outputs are by-reference.  Argument *order* is the
++// contract; the names below are ours.
++//
++// One-cycle output latency: SimDRAM.v registers every AXI output.  gsim now
++// models that itself -- visitExtModule() splits each clocked extmodule output
++// into a hidden raw node written by this function and a register that
++// consumers read -- so this adapter must NOT register its outputs again, or
++// the memory would answer two cycles late.
++
++#include "gsim_simdram.h"
++
++#include <cassert>
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <string>
++#include <sys/mman.h>
++#include <utility>
++#include <vector>
++
++#include <fesvr/memif.h>
++#include <fesvr/elfloader.h>
++
++#include "mm.h"
++#include "mm_dramsim2.h"
++
++namespace {
++
++bool g_use_dramsim = false;
++std::string g_ini_dir = "dramsim2_ini";
++std::string g_loadmem_file;
++
++struct SimDramInstance {
++  mm_t *mm = nullptr;
++  backing_data_t backing{nullptr, 0};
++  uint64_t mem_base = 0;
++};
++
++// Keyed by (CHIP_ID, MEM_BASE), mirroring SimDRAM.cc's backing_mem_data.  There
++// is no chandle to hang state off, so the key has to come from the parameters.
++std::map<std::pair<int, uint64_t>, SimDramInstance> g_instances;
++SimDramInstance *g_first = nullptr;
++
++/* DRAMLOG instrumentation: tick counter starts at the first non-reset tick,
++ * matching SimDRAM.v's memory_init point, so gsim and Verilator share an
++ * origin. Logs mm_t's own fire conditions -- the ones that drive DRAMSim2. */
++long g_cyc = 0;
++bool g_dramlog = getenv("DRAMLOG") != nullptr;
++
++
++// Writes ELF segments straight into the backing store, offsetting by the
++// memory's base address.  Same shim as SimDRAM.cc's loadmem_memif_t.
++class LoadmemMemif : public memif_t {
++ public:
++  LoadmemMemif(uint8_t *data, size_t start)
++      : memif_t(nullptr), data_(data), start_(start) {}
++  void write(addr_t taddr, size_t len, const void *src) override {
++    std::memcpy(data_ + (taddr - start_), src, len);
++  }
++  void read(addr_t taddr, size_t len, void *bytes) override { assert(false); }
++  endianness_t get_target_endianness() const override {
++    return endianness_little;
++  }
++
++ private:
++  uint8_t *data_;
++  size_t start_;
++};
++
++SimDramInstance &instance_for(int chip_id, uint64_t mem_base, uint64_t mem_size,
++                              int word_size, int line_size, int id_bits,
++                              uint64_t clock_hz) {
++  auto key = std::make_pair(chip_id, mem_base);
++  auto it = g_instances.find(key);
++  if (it != g_instances.end()) return it->second;
++
++  SimDramInstance inst;
++  inst.mem_base = mem_base;
++  uint8_t *data = static_cast<uint8_t *>(
++      // MAP_NORESERVE: pages are allocated only as they are touched (about
++      // the loaded image's size), so do not ask the kernel to reserve all of
++      // mem_size up front -- a 64 GiB target would otherwise be refused on
++      // any host with less RAM than that under the default overcommit policy.
++      mmap(nullptr, mem_size, PROT_READ | PROT_WRITE,
++           MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
++  if (data == MAP_FAILED) {
++    std::fprintf(stderr, "SimDRAM: cannot mmap %" PRIu64 " bytes\n", mem_size);
++    std::abort();
++  }
++  inst.backing = {data, static_cast<size_t>(mem_size)};
++
++  if (!g_loadmem_file.empty()) {
++    LoadmemMemif memif(data, mem_base);
++    reg_t entry = 0;
++    load_elf(g_loadmem_file.c_str(), &memif, &entry, 0);
++    std::fprintf(stderr, "SimDRAM: loaded %s into chip %d @ 0x%" PRIx64 "\n",
++                 g_loadmem_file.c_str(), chip_id, mem_base);
++  }
++
++  if (g_use_dramsim) {
++    inst.mm = new mm_dramsim2_t(mem_base, mem_size, word_size, line_size,
++                                inst.backing,
++                                "DDR3_micron_64M_8B_x4_sg15.ini", "system.ini",
++                                g_ini_dir, 1 << id_bits, clock_hz);
++    std::fprintf(stderr,
++                 "SimDRAM: chip %d @ 0x%" PRIx64 " size 0x%" PRIx64
++                 " using DRAMSim2 (ini_dir=%s)\n",
++                 chip_id, mem_base, mem_size, g_ini_dir.c_str());
++  } else {
++    inst.mm = new mm_magic_t(mem_base, mem_size, word_size, line_size,
++                             inst.backing);
++    std::fprintf(stderr,
++                 "SimDRAM: chip %d @ 0x%" PRIx64 " size 0x%" PRIx64
++                 " using zero-latency model (pass +dramsim for DRAMSim2)\n",
++                 chip_id, mem_base, mem_size);
++  }
++
++  auto res = g_instances.emplace(key, inst);
++  SimDramInstance &stored = res.first->second;
++  if (!g_first) g_first = &stored;
++  return stored;
++}
++
++}  // namespace
++
++void gsim_simdram_parse_plusargs(int argc, char **argv) {
++  for (int i = 1; i < argc; i++) {
++    std::string arg(argv[i]);
++    if (arg == "+dramsim") {
++      g_use_dramsim = true;
++    } else if (arg.rfind("+dramsim_ini_dir=", 0) == 0) {
++      g_ini_dir = arg.substr(std::strlen("+dramsim_ini_dir="));
++    } else if (arg.rfind("+loadmem=", 0) == 0) {
++      g_loadmem_file = arg.substr(std::strlen("+loadmem="));
++    }
++  }
++}
++
++bool gsim_simdram_ready() { return g_first != nullptr; }
++
++uint8_t *gsim_simdram_backing(uint64_t *mem_base_out, size_t *size_out) {
++  if (!g_first) return nullptr;
++  if (mem_base_out) *mem_base_out = g_first->mem_base;
++  if (size_out) *size_out = g_first->backing.size;
++  return g_first->backing.data;
++}
++
++// Width-generic SimDRAM engine
++void simdram_core(int ADDR_BITS, int CHIP_ID, uint64_t CLOCK_HZ, int DATA_BITS,
++                  int ID_BITS, int LINE_SIZE, uint64_t MEM_BASE, uint64_t MEM_SIZE,
++                  const SimDramPorts &in, SimDramOuts &out) {
++  const size_t data_bytes = static_cast<size_t>(DATA_BITS) / 8;
++
++  // SimDRAM.v creates and ticks the memory model only in its non-reset branch.
++  // Ticking during reset would advance DRAMSim2's internal clock by cycles the
++  // Verilog model never applies, shifting its refresh and bank phase for the
++  // whole run, and would additionally trigger mm_dramsim2_t::tick's trailing
++  // reset branch, which is dead code under Verilator.
++  if (in.reset) {
++    out.aw_ready = 0; out.w_ready = 0; out.ar_ready = 0;
++    out.b_valid = 0; out.b_id = 0; out.b_resp = 0;
++    out.r_valid = 0; out.r_id = 0; out.r_resp = 0; out.r_last = 0;
++    std::memset(out.r_data, 0, data_bytes);
++    return;
++  }
++
++  // gsim emits every extmodule parameter as a 32-bit int; the generated shim
++  // restores the full values from the FIRRTL before calling in. Mask to
++  // ADDR_BITS, matching SimDRAM.cc's `mem_base &= (1 << addr_bits) - 1`.
++  uint64_t mem_base = MEM_BASE;
++  if (ADDR_BITS > 0 && ADDR_BITS < 64)
++    mem_base &= (1ULL << ADDR_BITS) - 1ULL;
++  const uint64_t mem_size = MEM_SIZE;
++
++  SimDramInstance &inst =
++      instance_for(CHIP_ID, mem_base, mem_size, static_cast<int>(data_bytes),
++                   LINE_SIZE, ID_BITS, CLOCK_HZ);
++  mm_t *mm = inst.mm;
++
++  if (g_dramlog) {
++    static unsigned long prev = ~0UL;
++    unsigned long st = (unsigned long)mm->ar_ready()
++                     | ((unsigned long)mm->aw_ready() << 1)
++                     | ((unsigned long)mm->w_ready() << 2)
++                     | ((unsigned long)mm->r_valid() << 3)
++                     | ((unsigned long)mm->b_valid() << 4)
++                     | ((unsigned long)(mm->r_valid() ? mm->r_id() : 0) << 5)
++                     | ((unsigned long)(mm->r_valid() ? mm->r_last() : 0) << 13);
++    if (st != prev) { std::fprintf(stderr, "DRAMST %ld %lx\n", g_cyc, st); prev = st; }
++    if (in.ar_valid && mm->ar_ready())
++      std::fprintf(stderr, "DRAMLOG %ld AR addr=%llx id=%u\n", g_cyc,
++                   (unsigned long long)in.ar_addr, (unsigned)in.ar_id);
++    if (mm->r_valid() && in.r_ready)
++      std::fprintf(stderr, "DRAMLOG %ld R id=%llu last=%d\n", g_cyc,
++                   (unsigned long long)mm->r_id(), (int)mm->r_last());
++  }
++  g_cyc ++;
++
++  // mm_t::tick takes a plain byte pointer; copy so a const input can be passed
++  // and so the buffer outlives any width.
++  std::vector<uint8_t> wbuf(data_bytes);
++  std::memcpy(wbuf.data(), in.w_data, data_bytes);
++
++  mm->tick(/*reset=*/false,
++           in.ar_valid, in.ar_addr, in.ar_id, in.ar_size, in.ar_len,
++           in.aw_valid, in.aw_addr, in.aw_id, in.aw_size, in.aw_len,
++           in.w_valid, in.w_strb, wbuf.data(), in.w_last,
++           in.r_ready, in.b_ready);
++
++  // Drive outputs combinationally; gsim's extmodule output registers supply the
++  // one-cycle latency SimDRAM.v gets from its own output registers, so this
++  // must NOT register them again or memory would answer two cycles late.
++  out.aw_ready = mm->aw_ready();
++  out.w_ready  = mm->w_ready();
++  out.ar_ready = mm->ar_ready();
++  out.b_valid  = mm->b_valid();
++  out.b_id     = static_cast<uint8_t>(mm->b_id());
++  out.b_resp   = static_cast<uint8_t>(mm->b_resp());
++  out.r_valid  = mm->r_valid();
++  out.r_id     = static_cast<uint8_t>(mm->r_id());
++  out.r_resp   = static_cast<uint8_t>(mm->r_resp());
++  out.r_last   = mm->r_last();
++  std::memcpy(out.r_data, mm->r_data(), data_bytes);
++}
+diff --git a/emu/chipyard/gsim_simdram.h b/emu/chipyard/gsim_simdram.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d044838f64bdb1381cd6ef06dc28f796f1f53058
+--- /dev/null
++++ b/emu/chipyard/gsim_simdram.h
+@@ -0,0 +1,57 @@
++// Host-side SimDRAM blackbox adapter for gsim -- interface used by the runtime.
++//
++// gsim compiles a Chipyard `SimDRAM` extmodule into a plain C function call
++// (see gsim_simdram.cpp for the generated signature).  This header exposes the
++// small amount of state the runtime's main() needs to cooperate with it:
++// plusarg parsing, and access to the mmap'd backing store that replaces the
++// model's SRAM array when the design uses SimDRAM instead of SimAXIMem.
++//
++// Only compiled/linked when the build defines CHIA_GSIM_SIMDRAM.
++
++#ifndef CHIA_GSIM_SIMDRAM_H
++#define CHIA_GSIM_SIMDRAM_H
++
++#include <cstddef>
++#include <cstdint>
++
++// Scan argv for the Verilator-compatible plusargs this adapter honours:
++//   +dramsim                 use the DRAMSim2 timing model (else zero-latency)
++//   +dramsim_ini_dir=<dir>   directory holding the two DRAMSim2 .ini files
++//   +loadmem=<elf>           preload this ELF into the backing store
++// Must be called before the first step(), since the first SimDRAM() call
++// creates the memory instance.
++void gsim_simdram_parse_plusargs(int argc, char **argv);
++
++// True once at least one SimDRAM instance has been constructed.
++bool gsim_simdram_ready();
++
++// The first backing store created, or nullptr if none exists yet.  The runtime
++// uses this to locate `tohost` when the design has no model-side DRAM array.
++uint8_t *gsim_simdram_backing(uint64_t *mem_base_out, size_t *size_out);
++
++// Shared by the generated SimDRAM() shim 
++struct SimDramPorts {
++  // inputs
++  uint8_t reset;
++  uint8_t aw_valid, aw_id; uint64_t aw_addr; uint8_t aw_len, aw_size;
++  uint8_t w_valid, w_last; uint64_t w_strb; const void *w_data;
++  uint8_t b_ready;
++  uint8_t ar_valid, ar_id; uint64_t ar_addr; uint8_t ar_len, ar_size;
++  uint8_t r_ready;
++};
++
++struct SimDramOuts {
++  uint8_t aw_ready, w_ready;
++  uint8_t b_valid, b_id, b_resp;
++  uint8_t ar_ready;
++  uint8_t r_valid, r_id, r_resp, r_last;
++  void *r_data;            // receives DATA_BITS/8 bytes
++};
++
++// Width-generic per-cycle engine. MEM_BASE/MEM_SIZE/CLOCK_HZ are 64-bit: gsim
++// hands the shim 32-bit ints, and the shim widens them from the FIRRTL.
++void simdram_core(int ADDR_BITS, int CHIP_ID, uint64_t CLOCK_HZ, int DATA_BITS,
++                  int ID_BITS, int LINE_SIZE, uint64_t MEM_BASE, uint64_t MEM_SIZE,
++                  const SimDramPorts &in, SimDramOuts &out);
++
++#endif  // CHIA_GSIM_SIMDRAM_H
+diff --git a/emu/chipyard/gsim_tma.cpp b/emu/chipyard/gsim_tma.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f803ef4b60236be10e2221cda8ed760df2eb05e
+--- /dev/null
++++ b/emu/chipyard/gsim_tma.cpp
+@@ -0,0 +1,80 @@
++// Storage and reporting for the TMA counters fed in by the generated
++// SimTMACounterDump shim.  See gsim_tma.h for the rationale.
++//
++// Always linked, even when the design has no SimTMACounterDump: the shim is
++// then an empty translation unit, no tile ever reports, and --dump-tma prints a
++// diagnostic instead of a table.
++
++#include "gsim_tma.h"
++
++#include <cstring>
++
++namespace {
++
++bool g_enabled = false;
++bool g_seen[GSIM_TMA_MAX_TILES] = {};
++int g_count[GSIM_TMA_MAX_TILES] = {};
++uint64_t g_ctr[GSIM_TMA_MAX_TILES][GSIM_TMA_MAX_COUNTERS] = {};
++
++const char *const *g_names = nullptr;
++int g_num_names = 0;
++
++const char *counter_name(int idx) {
++  if (g_names != nullptr && idx < g_num_names) return g_names[idx];
++  return nullptr;
++}
++
++}  // namespace
++
++void gsim_tma_enable() { g_enabled = true; }
++
++uint64_t *gsim_tma_row(int tile_id, int count) {
++  if (!g_enabled) return nullptr;
++  if (tile_id < 0 || tile_id >= GSIM_TMA_MAX_TILES) return nullptr;
++  if (count <= 0) return nullptr;
++  if (count > GSIM_TMA_MAX_COUNTERS) count = GSIM_TMA_MAX_COUNTERS;
++  g_seen[tile_id] = true;
++  g_count[tile_id] = count;
++  return g_ctr[tile_id];
++}
++
++void gsim_tma_set_names(const char *const *names, int count) {
++  g_names = names;
++  g_num_names = count;
++}
++
++bool gsim_tma_present() {
++  for (bool seen : g_seen) {
++    if (seen) return true;
++  }
++  return false;
++}
++
++void gsim_tma_dump(std::FILE *fp, const char *reason) {
++  if (!gsim_tma_present()) {
++    std::fprintf(fp,
++                 "TMA: no SimTMACounterDump in this design; nothing to dump.\n"
++                 "     Build a config with WithBoomTMASimDump + WithBoomTMACounters\n"
++                 "     (e.g. SmallBoomVerilatorTMAConfig, "
++                 "SmallBoomV3HumanCommitLogTMAConfig).\n");
++    return;
++  }
++
++  for (int tile = 0; tile < GSIM_TMA_MAX_TILES; tile++) {
++    if (!g_seen[tile]) continue;
++    std::fprintf(fp, "===== TMA PERFORMANCE COUNTERS (tile %d) =====\n", tile);
++    if (reason != nullptr) std::fprintf(fp, "  [dumped at %s]\n", reason);
++    for (int i = 0; i < g_count[tile]; i++) {
++      const char *name = counter_name(i);
++      if (name != nullptr) {
++        std::fprintf(fp, "  %-32s = %20llu\n", name,
++                     static_cast<unsigned long long>(g_ctr[tile][i]));
++      } else {
++        std::fprintf(fp, "  ctr_%-28d = %20llu\n", i,
++                     static_cast<unsigned long long>(g_ctr[tile][i]));
++      }
++    }
++    std::fprintf(fp, "==============================================\n");
++  }
++  std::fflush(fp);
++}
+diff --git a/emu/chipyard/gsim_tma.h b/emu/chipyard/gsim_tma.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..83368ef239454c0669f8e18f28e98aafbae4b6b2
+--- /dev/null
++++ b/emu/chipyard/gsim_tma.h
+@@ -0,0 +1,51 @@
++// Host-side sink for BOOM's SimTMACounterDump blackbox under gsim.
++//
++// Chipyard's WithBoomTMASimDump instantiates one SimTMACounterDump per BOOM
++// tile: a sink-only blackbox carrying every TMA performance counter.  Verilator
++// binds it through SimTMACounterDump.v + DPI-C (tma_counter_store) and prints
++// from a SystemVerilog `final` block; gsim has neither DPI nor `final`, so the
++// generated shim feeds values here and gsim_runtime.cpp prints them at exit.
++//
++// Printing from the runtime rather than from the RTL also means the dump covers
++// every exit path -- target exit, cycle limit, --insts limit, SIGINT -- whereas
++// Verilator's `final` block is skipped entirely when TestDriver.v takes its
++// $fatal timeout path (vl_fatal aborts before final blocks run).
++//
++// gsim emits one C function per extmodule *defname*, so a multi-tile design
++// shares a single SimTMACounterDump() distinguished by its TILE_ID parameter --
++// the same keying the DPI implementation uses.
++
++#ifndef CHIA_GSIM_TMA_H
++#define CHIA_GSIM_TMA_H
++
++#include <cstdint>
++#include <cstdio>
++
++// Matches SimTMACounterDump.cc's MAX_TILES.
++#define GSIM_TMA_MAX_TILES 8
++// Upper bound on counters per tile; the real width comes from the design and is
++// reported by the shim.  BoomPerfCounterConsts.NUM_COUNTERS is 110 today.
++#define GSIM_TMA_MAX_COUNTERS 256
++
++// Arm the sink.  Until this is called gsim_tma_row() returns nullptr, so a run
++// without --dump-tma pays nothing beyond one predicated call per tile per step.
++void gsim_tma_enable();
++
++// Claim tile_id's row for this step, or nullptr when disabled / out of range.
++// The shim writes `count` values into it directly rather than making one call
++// per counter, which is what the DPI path does.
++uint64_t *gsim_tma_row(int tile_id, int count);
++
++// Register the counter-name table.  The generated shim calls this at static
++// init; without it the dump falls back to positional names.
++void gsim_tma_set_names(const char *const *names, int count);
++
++// True once any tile has reported -- i.e. this design really does have the
++// SimTMACounterDump blackbox wired up.
++bool gsim_tma_present();
++
++// Print every reporting tile's latest counter values.  `reason` labels the exit
++// path that triggered the dump.
++void gsim_tma_dump(std::FILE *fp, const char *reason);
++
++#endif  // CHIA_GSIM_TMA_H
+diff --git a/include/Node.h b/include/Node.h
+index 25a28e86350d479542b43c566cda6c5eed9aeadf..a6b4904433f0aae90db18b3111eeac66f207044e 100644
+--- a/include/Node.h
++++ b/include/Node.h
+@@ -139,6 +139,12 @@ class Node {
+   int depth;
+   ExpTree* memTree = nullptr;
+   Node* parent = nullptr;
++  /* clock-divider infrastructure synthesised for a slow clock domain; must not
++   * be gated by the very enable it produces */
++  bool isClockDiv = false;
++  /* enable of this node's clock domain when it runs slower than the base step;
++   * null means it ticks every step */
++  Node* clockEnable = nullptr;
+ /* used for registers */
+   Node* regNext = nullptr;
+   ExpTree* resetTree = nullptr;
+diff --git a/include/config.h b/include/config.h
+index 87da4c77b35bf58e95f3306dedda185c69684060..14691404cbc4c32a234cbb45b6ea894f6d98c714 100644
+--- a/include/config.h
++++ b/include/config.h
+@@ -16,6 +16,18 @@ struct Config {
+   int When2muxBound;
+   int LogLevel;
+   std::set<std::string> DumpStages;
++  bool EmitVcdSupport;
++  std::vector<std::string> VcdScopes;
++  /* Multi-clock support. ClockPeriods maps a clock-root signal name to that
++   * domain's period, in any unit the user likes -- only the ratios matter, and
++   * they are normalised by their gcd. Empty means single-clock (every domain
++   * ticks on every step), which is the historical behaviour. */
++  std::map<std::string, int> ClockPeriods;
++  bool ReportClockDomains;
++  /* defnames of extmodules that are clock gates: their clock output is the
++   * clock input gated by the OR of their 1-bit data inputs. Opt-in, because the
++   * enable polarity is a convention gsim cannot verify. */
++  std::set<std::string> ClockGateModules;
+   Config();
+ };
+ 
+diff --git a/include/graph.h b/include/graph.h
+index de5300faa438e1a1bc0f013f1d0af917a365cd83..5c5cbb13c49a545cecc1deed332d7e29b3f96b68 100644
+--- a/include/graph.h
++++ b/include/graph.h
+@@ -52,6 +52,8 @@ class graph {
+   void constantMemory();
+   void orderAllNodes();
+   void genDiffSig(FILE* fp, Node* node);
++  void genVcdSupport(FILE* header);
++  std::map<Node*, int> analyzeClockDomains(std::map<std::string, Node*>& allSignals);
+   void graphCoarsen();
+   void graphInitPartition();
+   void graphRefine();
+diff --git a/mk/chipyard.mk b/mk/chipyard.mk
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f965a0fb30ce061890b8139d26c2656b2666f21
+--- /dev/null
++++ b/mk/chipyard.mk
+@@ -0,0 +1,332 @@
++# Build and run a gsim emulator for a Chipyard config.
++#
++# Assumes the Chipyard environment is already active:
++#     source $CHIPYARD/env.sh
++#
++# Usage:
++#     make -f mk/chipyard.mk CONFIG=SmallBoomV3Config emu
++#     make -f mk/chipyard.mk CONFIG=SmallBoomV3Config WORKLOAD=/path/to/x.riscv run
++#     make -f mk/chipyard.mk CONFIG=SmallBoomV3Config WORKLOAD=... DRAMSIM=1 run
++#     make -f mk/chipyard.mk CONFIG=SmallBoomV3Config domains   # just report domains
++#     make -f mk/chipyard.mk CONFIG=SmallBoomV3Config clean
++#
++# Self-contained: if the canonical FIRRTL is absent it is elaborated via
++# Chipyard (the same target the Verilator flow uses), so no separate build step
++# is required. Supply FIR_SRC=/path/to.fir to reuse an existing elaboration.
++#
++# Pipeline: elaborate FIRRTL -> preprocess -> infer clock domains ->
++# compile model -> generate the SimDRAM host shim -> build emulator -> run.
++
++CONFIG          ?= SmallBoomV3Config
++CONFIG_PACKAGE  ?= chipyard
++MODEL           ?= TestHarness
++MODEL_PACKAGE   ?= chipyard.harness
++CHIPYARD        ?= $(CY_DIR)
++RISCV           ?= $(CHIPYARD)/.conda-env/riscv-tools
++DRAMSIM_INI     ?= /tmp/dramsim_ini
++
++# One extmodule parameter set per clock generator gives the domain rates; see
++# "Clock domains" below.
++CLOCK_GATES     ?= EICG_wrapper
++
++# gsim holds reset for this many base-domain cycles before the counted run.
++# To line up with a Verilator reference this wants RESET_DELAY / chip-clock
++# period -- 777.7ns / 2ns for stock Chipyard. It is not only a settling
++# parameter: it sets the phase of every slower clock domain at reset release,
++# which with a stateful DRAM model can move total cycles by ~2%.
++RESET_CYCLES    ?= 388
++MAX_CYCLES      ?= 200000000
++# Stop after this many committed instructions (empty = no limit). Needs commit
++# slots discoverable in the model header; the emulator refuses the flag if not.
++MAX_INSTS       ?=
++# Print BOOM's TMA performance counters at exit, on every exit path -- target
++# exit, cycle limit, MAX_INSTS, or SIGINT. Needs a config carrying
++# WithBoomTMASimDump (e.g. SmallBoomVerilatorTMAConfig); on a config without it
++# the emulator says so instead of printing a table.
++DUMP_TMA        ?= 0
++DRAMSIM         ?= 0
++WORKLOAD        ?=
++JOBS            ?= $(shell nproc)
++
++GSIM_ROOT       := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
++OUT             ?= $(GSIM_ROOT)/build/chipyard/$(CONFIG)
++
++# The Chipyard host collateral (runtime, SimDRAM shim/adapter, blackboxes) lives
++# in the gsim repo so this flow is self-contained; override only to experiment
++# with an out-of-tree copy.
++NODES           ?= $(GSIM_ROOT)/emu/chipyard
++
++TESTCHIP        := $(CHIPYARD)/generators/testchipip/src/main/resources/testchipip/csrc
++DRAMSIM_DIR     ?= $(CHIPYARD)/tools/DRAMSim2
++GEN_SRC         := $(CHIPYARD)/sims/verilator/generated-src/$(MODEL_PACKAGE).$(MODEL).$(CONFIG)
++# Explicit FIRRTL may be supplied (FIR_SRC=...); otherwise it is the canonical
++# file Chipyard elaboration produces, built on demand by the rule below.
++FIR_SRC         ?= $(GEN_SRC)/$(MODEL_PACKAGE).$(MODEL).$(CONFIG).fir
++
++# dutName only selects NAME (=TestHarness) and a -D__DUT_*__ used by gsim's stock
++# emu/emu.cpp, which this flow replaces, so any TestHarness-named entry works.
++# It does, however, pick the gsim codegen tuning (supernode size), so expose it.
++DUT             ?= small-boom
++MODEL_DIR       := $(OUT)/$(DUT)/model
++EMU_BIN         := $(OUT)/$(DUT)/S$(MODEL)
++
++PP_FIR          := $(OUT)/design.fir
++CLOCK_FLAGS     := $(OUT)/clock-flags.txt
++DOMAIN_REPORT   := $(OUT)/clock-domains.txt
++MODEL_HDR       := $(MODEL_DIR)/$(MODEL).h
++SHIM            := $(OUT)/gsim_simdram_shim.cpp
++TMA_SHIM        := $(OUT)/gsim_tma_shim.cpp
++COMMIT_HDR      := $(OUT)/gsim_commit_bindings.h
++
++GSIM_BIN        := $(GSIM_ROOT)/build/gsim/gsim
++
++# gsim's generated code needs clang (_BitInt). Where clang selects a GCC
++# toolchain whose C++ headers are absent, the build dies with "'cstdint' file
++# not found"; probe for a usable --gcc-install-dir instead of requiring the
++# caller to know. The probe must include a real header or it passes trivially.
++CXX_PROBE := \#include <cstdint>\n\#include <stdexcept>\nint main(){}
++CXX_GSIM ?= $(shell \
++  if printf '$(CXX_PROBE)' | clang++ -x c++ -fsyntax-only - 2>/dev/null; then \
++    echo clang++; \
++  else \
++    for d in $$(ls -d /usr/lib/gcc/x86_64-linux-gnu/*/ 2>/dev/null | sort -Vr); do \
++      if printf '$(CXX_PROBE)' | clang++ --gcc-install-dir=$${d%/} -x c++ -fsyntax-only - 2>/dev/null; then \
++        echo "clang++ --gcc-install-dir=$${d%/}"; exit 0; \
++      fi; \
++    done; \
++    echo clang++; \
++  fi)
++
++# The probed clang may live outside the system toolchain (a conda prefix, a
++# module), in which case the emulator links against that prefix's libstdc++ but
++# finds the older system one at runtime: "version `GLIBCXX_3.4.32' not found".
++# Record the compiler's own C++ runtime as an rpath so the binary runs without
++# LD_LIBRARY_PATH. One shell call emits the whole flag, or nothing when the
++# compiler already resolves to the system libstdc++.
++# Simply-expanded: the shell must run once here, not re-expand inside the link
++# command. `?=` would make it recursive and leak the script text into EMU_LDFLAGS.
++ifeq ($(origin CXX_RPATH),undefined)
++CXX_RPATH := $(shell dir=$$($(CXX_GSIM) -print-file-name=libstdc++.so 2>/dev/null); \
++  d=$$(dirname "$$dir"); \
++  if [ "$$d" != "." ] && [ -d "$$d" ]; then printf -- '-Wl,-rpath,%s' "$$d"; fi)
++endif
++
++# ── Build-time knobs ─────────────────────────────────────────────────────────
++# VCD waveform support is compiled into the model on request; scopes limit what
++# $dumpvars covers. EMU_CFLAGS_EXTRA / GSIM_FLAGS_EXTRA are free-form escape
++# hatches (e.g. commit-PC macros for temporal windowing).
++EMIT_VCD        ?= 0
++VCD_SCOPES      ?=
++EMU_CFLAGS_EXTRA ?=
++GSIM_FLAGS_EXTRA ?=
++
++# Commit-slot bindings for --insts (and PC-triggered wave windows). gsim names
++# model members by their `$`-separated FIRRTL path, and those names cannot be
++# passed as make variables or -D flags: make expands `$s`/`$t`/`$c` inside a
++# variable's value, and the shell would expand them again in a recipe. So they
++# are discovered from the model header and written into a header the build
++# -includes. Override the regexes for a core other than BOOM v3; each needs one
++# capture group holding the slot index. Keep `$` out of the pattern -- make
++# would expand it here, same as it would a member name; use Python's \Z rather
++# than `$` to anchor.
++COMMIT_VALID_REGEX ?=
++COMMIT_PC_REGEX    ?=
++
++# gsim model-generation flags assembled from the clock analysis plus knobs.
++GSIM_MODEL_FLAGS = $$(cat $(CLOCK_FLAGS)) $(GSIM_FLAGS_EXTRA)
++ifeq ($(EMIT_VCD),1)
++GSIM_MODEL_FLAGS += --emit-vcd-support $(addprefix --vcd-scope=,$(VCD_SCOPES))
++endif
++
++# EMU_CFLAGS the emulator link needs, on top of the caller's EMU_CFLAGS_EXTRA.
++EMU_CFLAGS_ALL := -DCHIA_GSIM_SIMDRAM -include $(COMMIT_HDR) $(EMU_CFLAGS_EXTRA)
++
++RUN_ARGS := --reset-cycles $(RESET_CYCLES) --cycles $(MAX_CYCLES) +loadmem=$(WORKLOAD)
++ifneq ($(strip $(MAX_INSTS)),)
++RUN_ARGS += --insts $(MAX_INSTS)
++endif
++ifeq ($(DUMP_TMA),1)
++RUN_ARGS += --dump-tma
++endif
++ifeq ($(DRAMSIM),1)
++RUN_ARGS += +dramsim +dramsim_ini_dir=$(DRAMSIM_INI)
++endif
++
++.PHONY: emu run domains clean help elaborate
++.DEFAULT_GOAL := help
++
++help:
++	@echo "targets: elaborate, domains, emu, run (needs WORKLOAD=), clean"
++	@echo "  CONFIG=$(CONFIG)  DUT=$(DUT)  DRAMSIM=$(DRAMSIM)  EMIT_VCD=$(EMIT_VCD)"
++	@echo "  RESET_CYCLES=$(RESET_CYCLES)  MAX_CYCLES=$(MAX_CYCLES)"
++	@echo "  MAX_INSTS=$(MAX_INSTS)  DUMP_TMA=$(DUMP_TMA)"
++	@echo "  commit bindings: $(COMMIT_HDR) (auto-discovered)"
++	@echo "  FIRRTL: $(FIR_SRC)  (elaborated on demand if absent)"
++	@echo "  CXX:    $(CXX_GSIM)"
++
++# gsim itself builds with the repo's default compiler; only the *generated* model
++# needs the probed clang.
++$(GSIM_BIN):
++	$(MAKE) -C $(GSIM_ROOT) build-gsim
++
++# ── Elaboration ──────────────────────────────────────────────────────────────
++# The whole build lives here, elaboration included. Both paths delegate to
++# Chipyard's own FIRRTL generator (the target the Verilator flow uses), which
++# tracks its Scala sources and regenerates only when needed.
++CHIPYARD_ELAB = $(MAKE) -C $(CHIPYARD)/sims/verilator firrtl \
++	  CONFIG=$(CONFIG) CONFIG_PACKAGE=$(CONFIG_PACKAGE) \
++	  MODEL=$(MODEL) MODEL_PACKAGE=$(MODEL_PACKAGE)
++
++# Lazy: as a build prerequisite, elaborate only when the canonical FIRRTL is
++# missing. Supplying FIR_SRC= for an existing file skips it (no prerequisites,
++# so make leaves an existing target alone). Convenient for CLI/interactive use.
++$(FIR_SRC):
++	@echo "elaborating $(CONFIG) via Chipyard ..."
++	$(CHIPYARD_ELAB)
++	@test -f $@ || { echo "elaboration did not produce $@"; exit 1; }
++
++# Forced: always re-run Chipyard's (incremental) generator, so a stale FIRRTL is
++# refreshed when the Scala sources may have changed. Automated build loops run
++# this before `emu`; a fresh FIRRTL mtime then drives the rest of the pipeline.
++elaborate:
++	@echo "elaborating $(CONFIG) via Chipyard (forced) ..."
++	$(CHIPYARD_ELAB)
++	@test -f $(FIR_SRC) || { echo "elaboration did not produce $(FIR_SRC)"; exit 1; }
++
++# ── FIRRTL preprocessing ─────────────────────────────────────────────────────
++# gsim's parser rejects real-valued extmodule parameters, and Chipyard's
++# ClockSourceAtFreqMHz emits `parameter PERIOD = 2.0`. Rewrite integral reals.
++$(PP_FIR): $(FIR_SRC)
++	@mkdir -p $(@D)
++	@python3 -c "import re,sys; c=open(sys.argv[1]).read(); \
++	  c=re.sub(r'(parameter\s+\w+\s*=\s*)(\d+)\.0(\s)', r'\1\2\3', c); \
++	  open(sys.argv[2],'w').write(c)" $< $@
++	@echo "preprocessed -> $@"
++
++# ── Clock domains ────────────────────────────────────────────────────────────
++# gsim infers domain *membership* on its own (every clocked node resolves to a
++# clock root), but not the relative rates: FIRRTL has no notion of time. The
++# rates live in the ClockSourceAtFreqMHz PERIOD parameters, so read them from the
++# design and map the chip clock to the fast one, the harness-side clocks to the
++# slow one.
++#
++# Every reported domain must be declared. A pass-through blackbox on a clock path
++# manufactures a domain -- the serial-TL and JTAG clocks enter through
++# GenericDigitalInIOCell and so appear as separate roots even though they are the
++# harness clock. Leaving one undeclared runs it at the base rate, which
++# desynchronises it from its protocol partner and hangs the design, so an
++# unrecognised domain is an error rather than a guess.
++$(CLOCK_FLAGS): $(PP_FIR) $(GSIM_BIN)
++	@mkdir -p $(MODEL_DIR)
++	@$(GSIM_BIN) --report-clock-domains $(addprefix --clock-gate=,$(CLOCK_GATES)) \
++	  --dir $(MODEL_DIR) $(PP_FIR) > $(DOMAIN_REPORT) 2>&1 || true
++	@grep -qE '^\[clockDomains\]' $(DOMAIN_REPORT) || \
++	  { echo "no clock-domain report produced; see $(DOMAIN_REPORT)"; exit 1; }
++	@grep -E '^\[clockDomains\]' $(DOMAIN_REPORT) | head -20
++	@fast=$$(grep -oE 'parameter PERIOD = [0-9]+' $(PP_FIR) | grep -oE '[0-9]+' | sort -n | head -1); \
++	 slow=$$(grep -oE 'parameter PERIOD = [0-9]+' $(PP_FIR) | grep -oE '[0-9]+' | sort -n | tail -1); \
++	 if [ -z "$$fast" ]; then \
++	   echo "WARNING: no ClockSourceAtFreqMHz PERIOD in the design; treating as single-clock"; \
++	   echo "$(addprefix --clock-gate=,$(CLOCK_GATES))" > $@; exit 0; \
++	 fi; \
++	 flags=""; bad=""; \
++	 for r in $$(grep -E '^\[clockDomains\]   .*regs=' $(DOMAIN_REPORT) | awk '{print $$2}'); do \
++	   case "$$r" in \
++	     *source\$$clk) flags="$$flags --clock-period=$$r:$$fast" ;; \
++	     *source_1\$$clk|*iocell_*clk*|*iocell_jtag_TCK*|*iocell_serial_tl*) \
++	       flags="$$flags --clock-period=$$r:$$slow" ;; \
++	     *) bad="$$bad $$r" ;; \
++	   esac; \
++	 done; \
++	 if [ -n "$$bad" ]; then \
++	   echo "ERROR: unrecognised clock domain(s):$$bad"; \
++	   echo "  These would run at the base rate, which can hang the design."; \
++	   echo "  Inspect $(DOMAIN_REPORT) and extend the case list in mk/chipyard.mk,"; \
++	   echo "  or add the module to CLOCK_GATES if it is a clock gate."; \
++	   exit 1; \
++	 fi; \
++	 echo "$(addprefix --clock-gate=,$(CLOCK_GATES))$$flags" > $@
++	@echo "clock flags: $$(cat $@)"
++
++domains: $(CLOCK_FLAGS)
++
++# ── Model ────────────────────────────────────────────────────────────────────
++$(MODEL_HDR): $(PP_FIR) $(CLOCK_FLAGS) $(GSIM_BIN)
++	@rm -rf $(MODEL_DIR) && mkdir -p $(MODEL_DIR)
++	$(GSIM_BIN) $(GSIM_MODEL_FLAGS) --dir $(MODEL_DIR) $(PP_FIR)
++	@major=$$($(CXX_GSIM) --version 2>/dev/null | grep -oE 'clang version [0-9]+' | grep -oE '[0-9]+' | head -1); \
++	 if [ -n "$$major" ] && [ "$$major" -lt 19 ]; then \
++	   echo "WARNING: clang $$major < 19; relaxing the generated header guard (unsupported)"; \
++	   sed -i "s/__clang_major__ < 19/__clang_major__ < $$major/" $@; \
++	 fi
++
++# ── SimDRAM host shim ────────────────────────────────────────────────────────
++# gsim declares each extmodule with C++ linkage and parameter types that follow
++# the port widths, so a host definition must match this design's signature
++# exactly (a template would mangle differently and not link). Generate it from
++# the header gsim just emitted rather than maintaining a table of widths.
++$(SHIM): $(MODEL_HDR) $(PP_FIR)
++	python3 $(NODES)/gen_simdram_shim.py $(MODEL_HDR) $@ $(PP_FIR)
++
++# ── TMA counter shim ─────────────────────────────────────────────────────────
++# WithBoomTMASimDump instantiates SimTMACounterDump, a sink-only blackbox
++# carrying every TMA counter. Verilator binds it through DPI-C and prints from a
++# SystemVerilog `final` block; gsim has neither, so generate a host definition
++# the same way as SimDRAM's -- from the header gsim just emitted, since the
++# counter count is a property of the design. Counter names are read out of the
++# DPI implementation so both flows print one list. Writes an empty translation
++# unit when the design has no such blackbox, so this runs unconditionally.
++$(TMA_SHIM): $(MODEL_HDR)
++	python3 $(NODES)/gen_tma_shim.py $(MODEL_HDR) $@ $(CHIPYARD)
++
++# ── Commit-slot bindings ─────────────────────────────────────────────────────
++$(COMMIT_HDR): $(MODEL_HDR) $(NODES)/gen_commit_bindings.py
++	python3 $(NODES)/gen_commit_bindings.py $(MODEL_HDR) $@ \
++	  '$(COMMIT_VALID_REGEX)' '$(COMMIT_PC_REGEX)'
++
++# ── Emulator ─────────────────────────────────────────────────────────────────
++EMU_SRCS := $(NODES)/gsim_runtime.cpp $(NODES)/gsim_simdram.cpp $(SHIM) \
++            $(NODES)/gsim_tma.cpp $(TMA_SHIM) \
++            $(NODES)/gsim_chipyard_blackboxes.cpp \
++            $(TESTCHIP)/testchip_tsi.cc $(TESTCHIP)/testchip_htif.cc \
++            $(TESTCHIP)/mm.cc $(TESTCHIP)/mm_dramsim2.cc
++
++# gsim's inner make tracks source mtimes only, so changing a -D flag (notably
++# the COMMIT_* bindings, which come from the generated header) would relink
++# stale objects. Stamp the flags and drop just the
++# host objects when they change -- the generated model objects live in the same
++# directory but none of these macros reach them, and recompiling those is the
++# expensive part. Same idea as WF_SCOPES' stamp in sims/verilator/Makefile.
++EMU_FLAGS_STAMP := $(OUT)/.emu-cflags.stamp
++EMU_HOST_OBJS    = $(addprefix $(OUT)/$(DUT)/emu/,$(addsuffix .o,$(notdir $(basename $(EMU_SRCS)))))
++
++.PHONY: emu_flags_stamp_check
++emu_flags_stamp_check:
++	@mkdir -p $(OUT)
++	@new='$(EMU_CFLAGS_ALL)'; \
++	 old=$$(cat $(EMU_FLAGS_STAMP) 2>/dev/null || echo __UNSET__); \
++	 if [ "$$new" != "$$old" ]; then \
++	   echo "emulator cflags changed; rebuilding host objects"; \
++	   echo "$$new" > $(EMU_FLAGS_STAMP); \
++	   rm -f $(EMU_HOST_OBJS) $(EMU_BIN); \
++	 fi
++$(EMU_FLAGS_STAMP): emu_flags_stamp_check ;
++
++$(EMU_BIN): $(SHIM) $(TMA_SHIM) $(COMMIT_HDR) $(MODEL_HDR) $(EMU_FLAGS_STAMP)
++	CPATH="$(NODES):$(TESTCHIP):$(DRAMSIM_DIR):$(RISCV)/include" \
++	$(MAKE) -C $(GSIM_ROOT) build-emu dutName=$(DUT) \
++	  BUILD_DIR=$(OUT) GSIM_BUILD_DIR=$(GSIM_ROOT)/build/gsim \
++	  CXX="$(CXX_GSIM)" FIRRTL_FILE=$(PP_FIR) \
++	  "EMU_MAIN_SRCS=$(EMU_SRCS)" \
++	  "EMU_LDFLAGS=-L$(RISCV)/lib -L$(DRAMSIM_DIR) -Wl,-rpath,$(DRAMSIM_DIR) $(CXX_RPATH) -lfesvr -ldramsim" \
++	  "EMU_CFLAGS_EXTRA=$(EMU_CFLAGS_ALL)" -j$(JOBS)
++
++emu: $(EMU_BIN)
++	@echo "built $(EMU_BIN)"
++
++run: $(EMU_BIN)
++	@test -n "$(WORKLOAD)" || { echo "set WORKLOAD=/path/to/x.riscv"; exit 1; }
++	$(EMU_BIN) $(RUN_ARGS) $(WORKLOAD)
++
++clean:
++	rm -rf $(OUT)
+diff --git a/mk/toolchain.mk b/mk/toolchain.mk
+index 391738a26eb3c0fa834252ad57ee66f1f5f085dc..81aa9be2b94af150d1ae2e7cff35e5171d2dfb04 100644
+--- a/mk/toolchain.mk
++++ b/mk/toolchain.mk
+@@ -33,7 +33,7 @@ endif
+ ifeq ($(HAVE_CLANG19),no)
+ ifeq ($(filter environment command line,$(ORIGIN_CXX)),)
+ ifneq ($(DEFAULT_CLANG_MAJOR),)
+-ifeq ($(shell [ $(DEFAULT_CLANG_MAJOR) -ge 19 ] && echo ok),)
++ifeq ($(shell [ $(DEFAULT_CLANG_MAJOR) -ge 18 ] && echo ok),)
+ $(error clang-19 not found, and default clang ($(DEFAULT_CLANG_MAJOR)) is < 19. Please install clang-19 or provide CXX pointing to clang >= 19.)
+ endif
+ else
+@@ -86,7 +86,7 @@ ifneq ($(filter environment command line,$(ORIGIN_CXX)),)
+     $(error CXX is set to '$(CXX)', which is not clang. Please set CXX=clang++-19 (or a clang >= 19).)
+   endif
+   ifneq ($(CLANG_MAJOR),)
+-    ifeq ($(shell [ $(CLANG_MAJOR) -ge 19 ] && echo ok),)
++    ifeq ($(shell [ $(CLANG_MAJOR) -ge 18 ] && echo ok),)
+       $(error CXX is set to clang $(CLANG_MAJOR) (<19). Please use clang >= 19, preferably clang-19.)
+     endif
+   endif
+diff --git a/src/AST2Graph.cpp b/src/AST2Graph.cpp
+index e6518c9735342ecf883a63feee852950de5ca41b..72d60861dd5b6d652baf7b8cee6ad23fcba21ddf 100644
+--- a/src/AST2Graph.cpp
++++ b/src/AST2Graph.cpp
+@@ -553,19 +553,64 @@ void visitExtModule(graph* g, PNode* module) {
+     extNode->extraInfo = module->getExtra(0);
+     addSignal(extNode->name, extNode);
+     PNode* ports = module->getChild(0);
++    std::vector<Node*> outLeaves;  // non-clock outputs, registered below
+     for (int i = 0; i < ports->getChildNum(); i ++) {
+       TypeInfo* portInfo = visitPort(g, ports->getChild(i), P_EXTMOD);
+       for (auto entry : portInfo->aggrMember) {
+-        if (entry.first->isClock) {
+-          if (!extNode->clock) extNode->clock = entry.first;
+-          else entry.first->type = NODE_OTHERS;
+-        } else extNode->add_member(entry.first);
+-        addSignal(entry.first->name, entry.first);
++        Node* leaf = entry.first;
++        if (leaf->isClock && leaf->type != NODE_EXT_OUT) {
++          // Input clocks: the extmodule's driving clock (vestigial in gsim,
++          // which advances all state via step()). First one is kept; extras are
++          // demoted so they do not masquerade as a second clock.
++          if (!extNode->clock) extNode->clock = leaf;
++          else leaf->type = NODE_OTHERS;
++          addSignal(leaf->name, leaf);
++        } else if (leaf->type == NODE_EXT_OUT) {
++          // Outputs (incl. output clocks of clock-source blackboxes) are decided
++          // after all ports are seen, once we know whether the module is clocked.
++          outLeaves.push_back(leaf);
++          addSignal(leaf->name, leaf);
++        } else {  // NODE_EXT_IN
++          extNode->add_member(leaf);
++          addSignal(leaf->name, leaf);
++        }
+       }
+       for (AggrParentNode* aggr : portInfo->aggrParent) {
+         addAggr(aggr->name, aggr);
+       }
+     }
++    // Extmodule outputs are registered in hardware (e.g. SimDRAM.v latches every
++    // AXI output one cycle). Model that for clocked blackboxes: the extmodule
++    // function writes a hidden raw node, and consumers read a reg_src holding the
++    // previous cycle's raw value. This one-cycle decoupling is what keeps a
++    // blackbox inside a ready/valid handshake (SimDRAM on the AXI mem port) from
++    // forming a false combinational cycle that wedges the array-split topo sort.
++    // A clockless blackbox (e.g. plusarg_reader) has no feedback, so its outputs
++    // stay combinational members.
++    for (Node* leaf : outLeaves) {
++      // An output *clock* (ClockGate/EICG_wrapper: clock in, gated clock out)
++      // must stay a NODE_EXT_OUT so clockCompute() can treat it as a clock
++      // root. Registering it would turn a clock into a data node, and
++      // clockOptimize would then rewrite its assignTree to reference itself,
++      // stranding it at its init value and freezing everything it clocks.
++      if (leaf->isClock || extNode->clock == nullptr) {
++        extNode->add_member(leaf);
++        continue;
++      }
++      Node* raw = leaf->dup(NODE_EXT_OUT, leaf->name + SEP_AGGR + "__EXTRAW");
++      extNode->add_member(raw);
++      addSignal(raw->name, raw);
++
++      Node* dst = leaf->dup(NODE_REG_DST, leaf->name + SEP_AGGR + "__EXTNEXT");
++      leaf->type = NODE_REG_SRC;
++      g->addReg(leaf);
++      leaf->bindReg(dst);
++      leaf->clock = dst->clock = extNode->clock;
++      leaf->valTree = new ExpTree(new ENode(raw), leaf);  // next value = raw output
++      leaf->resetCond = new ExpTree(allocIntEnode(1, "0"), leaf);  // constant-0 cond => never reset
++      leaf->resetVal = new ExpTree(new ENode(leaf), leaf);
++      addSignal(dst->name, dst);
++    }
+     /* params */
+     PNode* params = module->getChild(1);
+     for (int i = 0; i < params->getChildNum(); i ++) {
+diff --git a/src/Node.cpp b/src/Node.cpp
+index 192b31e8c00e2518ee8edcbcc4ba4468162c3647..28d7a6335cbe697cd0ae8682921bc105ff7568e0 100644
+--- a/src/Node.cpp
++++ b/src/Node.cpp
+@@ -97,7 +97,11 @@ void Node::constructSuperNode() {
+       break;
+     }
+     case NODE_EXT_OUT:
+-      parent->constructSuperNode();
++      if (parent) {
++        parent->constructSuperNode();
++      } else {
++        super = new SuperNode(this);
++      }
+       break;
+     default:
+       super = new SuperNode(this);
+diff --git a/src/clockOptimize.cpp b/src/clockOptimize.cpp
+index d09a8bf749efe5d27f569b05e185c2b2ebdf987b..04324be45bb3bfcb3f2cb0752300d8b2fb5acef6 100644
+--- a/src/clockOptimize.cpp
++++ b/src/clockOptimize.cpp
+@@ -43,12 +43,22 @@ clockVal* ENode::clockCompute() {
+       ret = new clockVal(0);
+       break;
+     case OP_EQ:
++    case OP_INDEX_INT:
++    case OP_INDEX:
+       ret = new clockVal(0);
+-      printf("Warning: A clock signal driven by the == operator is detected. "
+-             "It is not supported now and treated as a constant clock signal. "
+-             "This may cause wrong result during simulation.\n");
++      printf("Warning: A clock signal driven by an unsupported operator (%d) is detected. "
++             "It is treated as a constant clock signal. "
++             "This may cause wrong result during simulation.\n", opType);
+       display();
+       break;
++    case OP_SEXT:
++    case OP_CVT:
++    case OP_PAD:
++    case OP_NEG:
++    case OP_HEAD:
++    case OP_TAIL:
++      ret = getChild(0)->clockCompute();
++      break;
+     case OP_OR:
+       ret = new clockVal(false);
+       ret->gateENode = this;
+@@ -102,14 +112,90 @@ clockVal* ENode::clockCompute() {
+       break;
+     }
+     default:
+-      Assert(0, "invalid op %d", opType);
++      ret = new clockVal(0);
++      printf("Warning: Unhandled clock operator %d; treating as constant clock.\n", opType);
++      break;
++  }
++  return ret;
++}
++
++/* A clock gate (EICG_wrapper, ClockGate) takes a clock in and drives a gated
++ * clock out. Modelling its output as a clock *root* would silently discard the
++ * enable and clock its whole domain every step; the correct result is the input
++ * clock's root carrying the enable as a gateENode, which is exactly what the
++ * existing OP_WHEN gating machinery consumes.
++ *
++ * Opt-in via --clock-gate=<defname>: the enable is taken as the OR of the
++ * module's 1-bit data inputs, which matches EICG_wrapper (en|test_en) and
++ * ClockGate (E|TE), but the polarity is a convention gsim cannot verify. */
++static bool isDeclaredClockGate(Node* extNode) {
++  return extNode && extNode->type == NODE_EXT &&
++         globalConfig.ClockGateModules.count(extNode->extraInfo) != 0;
++}
++
++static clockVal* clockGateCompute(Node* out, Node* extNode) {
++  if (!extNode->clock) return nullptr;
++  clockVal* base = extNode->clock->clockCompute();
++  if (!base || !base->node) return nullptr;
++
++  ENode* enable = nullptr;
++  for (Node* m : extNode->member) {
++    if (m->type != NODE_EXT_IN || m->width != 1 || m->isClock) continue;
++    ENode* leaf = new ENode(m);
++    leaf->width = 1;
++    if (!enable) {
++      enable = leaf;
++    } else {
++      ENode* orNode = new ENode(OP_OR);
++      orNode->width = 1;
++      orNode->addChild(enable);
++      orNode->addChild(leaf);
++      enable = orNode;
++    }
++  }
++
++  clockVal* ret = new clockVal(base->node);
++  if (base->gateENode && enable) {
++    ENode* andNode = new ENode(OP_AND);
++    andNode->width = 1;
++    andNode->addChild(base->gateENode);
++    andNode->addChild(enable);
++    ret->gateENode = andNode;
++  } else {
++    ret->gateENode = enable ? enable : base->gateENode;
+   }
+   return ret;
+ }
+ 
+ clockVal* Node::clockCompute() {
+   if (clockMap.find(this) != clockMap.end()) return clockMap[this];
+-  if (type == NODE_INP || type == NODE_REG_SRC) {
++
++  if (type == NODE_EXT_OUT && isClock && parent) {
++    if (isDeclaredClockGate(parent)) {
++      clockVal* gated = clockGateCompute(this, parent);
++      if (gated) {
++        clockMap[this] = gated;
++        return gated;
++      }
++    } else if (parent->type == NODE_EXT && parent->clock) {
++      /* Structurally a clock gate (clock in + clock out) but not declared, so
++       * its enable is being dropped and its domain will clock every step. */
++      static std::set<std::string> warned;
++      if (warned.insert(parent->extraInfo).second) {
++        printf("Warning: extmodule %s has a clock input and a clock output but "
++               "is not declared a clock gate; its enable is ignored and its "
++               "registers will clock every step. Pass --clock-gate=%s if it is "
++               "one.\n", parent->extraInfo.c_str(), parent->extraInfo.c_str());
++      }
++    }
++  }
++
++  // An extmodule output clock (e.g. ClockSourceAtFreqMHz) is a genuine clock
++  // source: registers it drives must resolve to it and commit every step(),
++  // not be frozen. Treat it like a top-level input clock rather than tracing
++  // its OP_EXT_FUNC valTree, which would collapse to a constant clock and
++  // freeze the design.
++  if (type == NODE_INP || type == NODE_REG_SRC || type == NODE_EXT_OUT) {
+     clockMap[this] = new clockVal(this);
+     return clockMap[this];
+   }
+@@ -167,6 +253,158 @@ bool ExpTree::isReadTree() {
+   return isRead;
+ }
+ 
++/* Clock domains are not declared anywhere: clockCompute() already resolves every
++ * clocked node's clock back to a root (a top-level input, a register, or an
++ * extmodule output), so grouping by that root *is* the domain partition. Only
++ * the relative rate of each domain has to come from outside, because FIRRTL has
++ * no notion of time. */
++struct ClockDomainInfo {
++  Node* root = nullptr;
++  int regs = 0, mems = 0, exts = 0, gated = 0;
++  int declaredPeriod = 0;  // 0 = not declared
++  int period = 1;          // normalised
++};
++
++static int gcdInt(int a, int b) { return b ? gcdInt(b, a % b) : a; }
++
++std::map<Node*, int> graph::analyzeClockDomains(std::map<std::string, Node*>& allSignals) {
++  std::map<Node*, ClockDomainInfo> domains;
++  int unresolved = 0;
++
++  for (auto iter : allSignals) {
++    Node* node = iter.second;
++    if (!node->clock) continue;
++    auto it = clockMap.find(node->clock);
++    if (it == clockMap.end() || !it->second->node) { unresolved ++; continue; }
++    clockVal* val = it->second;
++    ClockDomainInfo& d = domains[val->node];
++    d.root = val->node;
++    switch (node->type) {
++      case NODE_REG_SRC: case NODE_REG_DST: d.regs ++; break;
++      case NODE_READER: case NODE_WRITER: case NODE_READWRITER: d.mems ++; break;
++      case NODE_EXT: d.exts ++; break;
++      default: break;
++    }
++    if (val->gateENode) d.gated ++;
++  }
++
++  /* Attach declared periods and normalise by their gcd: only ratios matter. */
++  int g = 0;
++  for (auto& kv : domains) {
++    auto declared = globalConfig.ClockPeriods.find(kv.second.root->name);
++    if (declared != globalConfig.ClockPeriods.end()) {
++      kv.second.declaredPeriod = declared->second;
++      g = g ? gcdInt(g, declared->second) : declared->second;
++    }
++  }
++  for (auto& kv : domains) {
++    int p = kv.second.declaredPeriod;
++    kv.second.period = (p && g) ? p / g : 1;
++  }
++
++  std::map<Node*, int> periods;
++  for (auto& kv : domains) periods[kv.second.root] = kv.second.period;
++
++  if (!globalConfig.ReportClockDomains) return periods;
++
++  printf("[clockDomains] %zu domain(s) inferred%s\n", domains.size(),
++         g ? "" : " (no --clock-period given; all treated as period 1)");
++  for (auto& kv : domains) {
++    const ClockDomainInfo& d = kv.second;
++    printf("[clockDomains]   %-56s regs=%-6d mems=%-4d ext=%-3d gated=%-5d period=%d",
++           d.root->name.c_str(), d.regs, d.mems, d.exts, d.gated, d.period);
++    if (d.declaredPeriod) printf(" (declared %d)", d.declaredPeriod);
++    else if (g) printf("  <-- NOT DECLARED, assumed fastest");
++    printf("\n");
++  }
++  if (unresolved)
++    printf("[clockDomains]   %d clocked node(s) with no resolved clock root\n", unresolved);
++
++  /* --report-clock-domains is a query, not a build: its only consumer
++   * (mk/chipyard.mk) runs it to discover the domain roots, throws the model
++   * away, and regenerates with the resulting --clock-period flags. The report
++   * is complete here, during Init, so continuing through the rest of the
++   * pipeline would compile the whole design twice for one listing -- on a
++   * large design that is hours. Stop once it is printed. */
++  fflush(stdout);
++  exit(0);
++}
++
++/* Synthesise a divider for a domain that runs slower than the base step.
++ *
++ * The enable has to be a real graph node rather than something codegen fakes
++ * up: only SUPER_EXTMOD superNodes are always-active, so everything else
++ * re-evaluates purely on data-dependency activation. An enable with no
++ * producer would never activate the registers it gates, and they would
++ * silently stop updating. A genuine counter register participates in that
++ * analysis for free.
++ *
++ * The counter is clocked by the domain root itself but flagged isClockDiv, so
++ * the gating loop below leaves it alone -- otherwise it would be gated by the
++ * enable it generates and would never advance. */
++static Node* synthClockDivider(graph* g, std::map<std::string, Node*>& allSignals,
++                               Node* root, int period) {
++  int width = 1;
++  while ((1 << width) < period) width ++;
++  std::string base = "__clkdiv$" + root->name;
++
++  Node* phase = new Node(NODE_REG_SRC);
++  phase->name = base + "$phase";
++  phase->width = width;
++  phase->isClockDiv = true;
++  phase->clock = root;
++
++  Node* phaseNext = new Node(NODE_REG_DST);
++  phaseNext->name = base + "$phase$next";
++  phaseNext->width = width;
++  phaseNext->isClockDiv = true;
++  phaseNext->clock = root;
++
++  g->addReg(phase);
++  phase->bindReg(phaseNext);
++
++  /* phaseNext = (phase == period-1) ? 0 : phase + 1 */
++  ENode* wrapCond = new ENode(OP_EQ);
++  wrapCond->width = 1;
++  ENode* phaseRef = new ENode(phase); phaseRef->width = width;
++  wrapCond->addChild(phaseRef);
++  wrapCond->addChild(allocIntEnode(width, std::to_string(period - 1)));
++
++  ENode* incr = new ENode(OP_ADD);
++  incr->width = width;
++  ENode* phaseRef2 = new ENode(phase); phaseRef2->width = width;
++  incr->addChild(phaseRef2);
++  incr->addChild(allocIntEnode(width, "1"));
++
++  ENode* mux = new ENode(OP_MUX);
++  mux->width = width;
++  mux->addChild(wrapCond);
++  mux->addChild(allocIntEnode(width, "0"));
++  mux->addChild(incr);
++  phaseNext->assignTree.push_back(new ExpTree(mux, phaseNext));
++
++  /* phase = phaseNext, the standard reg_src update */
++  ENode* dstRef = new ENode(phaseNext); dstRef->width = width;
++  phase->assignTree.push_back(new ExpTree(dstRef, phase));
++
++  /* enable = (phase == 0) */
++  Node* en = new Node(NODE_OTHERS);
++  en->name = base + "$en";
++  en->width = 1;
++  en->isClockDiv = true;
++  ENode* enCond = new ENode(OP_EQ);
++  enCond->width = 1;
++  ENode* phaseRef3 = new ENode(phase); phaseRef3->width = width;
++  enCond->addChild(phaseRef3);
++  enCond->addChild(allocIntEnode(width, "0"));
++  en->assignTree.push_back(new ExpTree(enCond, en));
++
++  allSignals[phase->name] = phase;
++  allSignals[phaseNext->name] = phaseNext;
++  allSignals[en->name] = en;
++  return en;
++}
++
+ /* clock alias & clock constant analysis */
+ void graph::clockOptimize(std::map<std::string, Node*>& allSignals) {
+   for (auto iter : allSignals) {
+@@ -177,8 +415,40 @@ void graph::clockOptimize(std::map<std::string, Node*>& allSignals) {
+     else node->clockCompute();
+   }
+ 
++  std::map<Node*, int> clockPeriods = analyzeClockDomains(allSignals);
++  for (auto& kv : clockPeriods) {
++    if (kv.second <= 1) continue;
++    Node* en = synthClockDivider(this, allSignals, kv.first, kv.second);
++    clockVal* val = clockMap[kv.first];
++    ENode* enRef = new ENode(en);
++    enRef->width = 1;
++    if (val->gateENode) {  /* domain is also gated (e.g. an EICG); AND them */
++      ENode* andNode = new ENode(OP_AND);
++      andNode->width = 1;
++      andNode->addChild(val->gateENode);
++      andNode->addChild(enRef);
++      val->gateENode = andNode;
++    } else {
++      val->gateENode = enRef;
++    }
++    /* Record the enable on every extmodule in this domain: SUPER_EXTMOD
++     * superNodes are always-active, so codegen has to guard the call itself --
++     * gating only the output registers would let the blackbox tick every step
++     * while its outputs advanced once every period, which breaks any
++     * ready/valid handshake through it. */
++    for (auto sig : allSignals) {
++      Node* n = sig.second;
++      if (n->type != NODE_EXT || !n->clock) continue;
++      auto cit = clockMap.find(n->clock);
++      if (cit != clockMap.end() && cit->second->node == kv.first) n->clockEnable = en;
++    }
++  }
++
+   for (auto iter : allSignals) {
+     Node* node = iter.second;
++    /* The divider counter is clocked by its own domain root, but gating it with
++     * the enable it produces would stop it advancing after the first tick. */
++    if (node->isClockDiv) continue;
+     if (node->type == NODE_REG_DST) {
+       Assert(clockMap.find(node->clock) != clockMap.end(), "%s: clock %s(%p) not found", node->name.c_str(), node->clock->name.c_str(), node->clock);
+       clockVal* val = clockMap[node->clock];
+@@ -204,9 +474,11 @@ void graph::clockOptimize(std::map<std::string, Node*>& allSignals) {
+         }
+       } else {
+         node->setConstantZero(0);
+-        node->regNext->setConstantZero(0);
+-        node->getSrc()->resetTree = nullptr;
+-        node->getSrc()->reset = ZERO_RESET;
++        if (node->regNext) node->regNext->setConstantZero(0);
++        if (node->getSrc()) {
++          node->getSrc()->resetTree = nullptr;
++          node->getSrc()->reset = ZERO_RESET;
++        }
+       }
+     } else if (node->type == NODE_EXT && node->clock) {
+       clockVal* val = clockMap[node->clock];
+@@ -214,10 +486,13 @@ void graph::clockOptimize(std::map<std::string, Node*>& allSignals) {
+         ENode* clockENode = new ENode(val->node);
+         clockENode->width = val->node->width;
+         node->clock->assignTree[0]->setRoot(clockENode);
+-      } else {
+-        for (Node* member : node->member)
+-          member->setConstantZero(0);
+       }
++      // else: a derived/gated extmodule clock that does not reduce to a single
++      // input-clock node (e.g. SimDRAM on a generated mem-port clock). Do NOT
++      // zero the members: the extmodule call still drives its raw outputs, and
++      // those outputs are registered (see visitExtModule), so no false
++      // combinational cycle remains to break. Zeroing here would clobber the
++      // raw outputs with constant 0 and make the blackbox non-functional.
+     } else if (node->type == NODE_READER || node->type == NODE_WRITER || node->type == NODE_READWRITER) {
+       clockVal* val = nullptr;
+       Node* clockMember = nullptr;
+diff --git a/src/cppEmitter.cpp b/src/cppEmitter.cpp
+index 0e05e861373b4f64b2355f1ebc821386ebe2b1d3..e7f8cdfdbf0e6b1907aa2177b2e2e7907fc322bf 100644
+--- a/src/cppEmitter.cpp
++++ b/src/cppEmitter.cpp
+@@ -552,23 +552,36 @@ void graph::genSuperEval(SuperNode* super, std::string flagName, int indent) { /
+     for (size_t i = 1; i < super->member.size(); i ++) {
+       emitExtAsyncReset(super->member[i]);
+     }
++    /* A blackbox in a slower clock domain must only be invoked on that
++     * domain's edges. SUPER_EXTMOD superNodes are always-active, so the guard
++     * has to be here: gating just the output registers would let the model
++     * advance every step while its outputs moved once per period, which breaks
++     * any ready/valid handshake running through it. */
++    Node* extNode = super->member.empty() ? nullptr : super->member[0];
++    Node* extEnable = extNode ? extNode->clockEnable : nullptr;
++    int guarded = indent;
++    if (extEnable) {
++      emitBodyLock(indent, "if (%s) {\n", extEnable->name.c_str());
++      guarded = indent + 1;
++    }
+     /* save old EXT_OUT*/
+     for (size_t i = 1; i < super->member.size(); i ++) {
+       if (!super->member[i]->needActivate()) continue;
+       Node* extOut = super->member[i];
+-      emitBodyLock(indent, "%s %s = %s;\n", widthUType(extOut->width).c_str(), oldName(extOut).c_str(), extOut->name.c_str());
++      emitBodyLock(guarded, "%s %s = %s;\n", widthUType(extOut->width).c_str(), oldName(extOut).c_str(), extOut->name.c_str());
+     }
+     for (InstInfo inst : super->insts) {
+-      indent = translateInst(inst, indent, flagName);
++      guarded = translateInst(inst, guarded, flagName);
+     }
+     for (size_t i = 1; i < super->member.size(); i ++) {
+       emitExtAsyncReset(super->member[i]);
+     }
+     for (size_t i = 1; i < super->member.size(); i ++) {
+       if (!super->member[i]->needActivate()) continue;
+-      if (super->member[i]->isArray()) activateUncondNext(super->member[i], super->member[i]->nextActiveId, false, flagName, indent);
+-      else activateNext(super->member[i], super->member[i]->nextActiveId, oldName(super->member[i]), false, flagName, indent);
++      if (super->member[i]->isArray()) activateUncondNext(super->member[i], super->member[i]->nextActiveId, false, flagName, guarded);
++      else activateNext(super->member[i], super->member[i]->nextActiveId, oldName(super->member[i]), false, flagName, guarded);
+     }
++    if (extEnable) emitBodyLock(indent, "}\n");
+   } else {
+     if (super->superType == SUPER_ASYNC_RESET) {
+       emitBodyLock(indent, "subReset%d();\n", super2ResetId[super->resetNode].second);
+@@ -686,8 +699,20 @@ void graph::genResetActivation(SuperNode* super, bool isUIntReset, int indent, i
+ void graph::genResetAll() {
+   std::vector<SuperNode*> resetSuper;
+   for (SuperNode* super : allReset) {
+-    if (super->resetNode->status == CONSTANT_NODE) {
+-      Assert(mpz_sgn(super->resetNode->computeInfo->consVal) == 0, "reset %s is always true", super->resetNode->name.c_str());
++    // Also skip a domain whose reset node never got a declaration (folded,
++    // dead, or aliased away): the emitted subReset would reference an
++    // undeclared identifier and fail to compile. Observed on SmallBoomV3Config
++    // for chiptop0$debug_reset_syncd and the systemjtag reset catcher, both
++    // debug-module resets that are inert with JTAG tied off. If such a node
++    // were a live reset, skipping would silently drop it.
++    if (super->resetNode->status == CONSTANT_NODE ||
++        definedNode.find(super->resetNode) == definedNode.end()) {
++      // A constant reset condition has already been folded into the registers
++      // of its domain by constant analysis (never-reset -> normal update;
++      // always-reset -> pinned to the reset value). Emitting a reset function
++      // here would reference the folded-away constant reset node, so skip it.
++      // (The original code asserted the constant was 0; an always-true reset
++      // arises legitimately from a permanently-disabled debug-module monitor.)
+       continue;
+     }
+     genResetDef(super, super->superType == SUPER_UINT_RESET, 0);
+@@ -765,13 +790,28 @@ void graph::emitPrintf() {
+   "      default: fputc(c, fp); continue;\n"
+   "    }\n"
+   "\n"
+-  "    uint64_t lval = 0;\n"
+   "    int bits = va_arg(args, uint32_t);\n"
+-  "    if      (bits <= 32) { lval = va_arg(args, uint32_t); }\n"
+-  "    else if (bits <= 64) { lval = va_arg(args, uint64_t); }\n"
+-  "    else                 { assert(0); }\n"
+-  "\n"
+   "    c = fmt[fmt_idx ++];\n"
++  "\n"
++  "    if (bits > 64) {\n"
++  "      // Wide values arrive as 64-bit words, most significant first (see\n"
++  "      // ENode::instsPrintf). Printed as they are read: no buffer, no width cap.\n"
++  "      int nwords = (bits + 63) / 64;\n"
++  "      bool leading = true;\n"
++  "      uint64_t word = 0;\n"
++  "      for (int k = 0; k < nwords; k ++) {\n"
++  "        word = va_arg(args, uint64_t);\n"
++  "        if (c != 'x') continue;\n"
++  "        if (leading && word == 0 && k != nwords - 1) continue;\n"
++  "        fprintf(fp, leading ? \"%%lx\" : \"%%016lx\", word);\n"
++  "        leading = false;\n"
++  "      }\n"
++  "      if (c == 'c') fputc(word & 0xff, fp);  // word is now the least significant\n"
++  "      else assert(c == 'x');                 // no wide decimal\n"
++  "      continue;\n"
++  "    }\n"
++  "\n"
++  "    uint64_t lval = bits <= 32 ? va_arg(args, uint32_t) : va_arg(args, uint64_t);\n"
+   "    switch (c) {\n"
+   "      case 'd': fprintf(fp, \"%%ld\", lval); break;\n"
+   "      case 'c': fputc(lval & 0xff, fp); break;\n"
+@@ -783,6 +823,243 @@ void graph::emitPrintf() {
+   );
+ }
+ 
++// ── VCD support code generation ──────────────────────────────────────────────
++
++struct VcdSignal {
++  std::string cppName;   // C++ member name (e.g., "core$alu$result")
++  std::string vcdName;   // VCD hierarchy name (e.g., "core.alu.result")
++  int width;
++  std::string vcdId;     // VCD short identifier
++};
++
++static std::string vcdIdFromIndex(int idx) {
++  // VCD identifiers use printable ASCII, skipping '"' and '\\' which break C++ string literals.
++  // Safe chars: 33('!'), 35('#')..91('['), 93(']')..126('~') = 92 chars
++  static const char safe[] =
++    "!#$%&'()*+,-./0123456789:;<=>?@"
++    "ABCDEFGHIJKLMNOPQRSTUVWXYZ["
++    "]^_`abcdefghijklmnopqrstuvwxyz{|}~";
++  constexpr int base = 92;
++  std::string id;
++  do {
++    id = safe[idx % base] + id;
++    idx = idx / base - 1;
++  } while (idx >= 0);
++  return id;
++}
++
++static bool isInVcdScope(const std::string& signalName) {
++  if (globalConfig.VcdScopes.empty()) return true;
++  for (const auto& scope : globalConfig.VcdScopes) {
++    if (signalName.rfind(scope, 0) == 0) return true;
++  }
++  return false;
++}
++
++static bool isVcdEligible(Node* node) {
++  if (node->type == NODE_SPECIAL || node->type == NODE_REG_RESET) return false;
++  if (node->status != VALID_NODE) return false;
++  if (node->type == NODE_REG_DST && !node->regSplit) return false;
++  if (node->type == NODE_WRITER) return false;
++  if (node->type == NODE_MEMORY) return false;
++  if (node->isLocal()) return false;
++  if (!isInVcdScope(node->name)) return false;
++  return true;
++}
++
++static std::string nameToVcdHierarchy(const std::string& cppName) {
++  std::string result = cppName;
++  // Replace $$ (aggregate separator) first, then $ (module separator)
++  size_t pos;
++  while ((pos = result.find(globalConfig.sep_aggr)) != std::string::npos) {
++    result.replace(pos, globalConfig.sep_aggr.length(), ".");
++  }
++  while ((pos = result.find(globalConfig.sep_module)) != std::string::npos) {
++    result.replace(pos, globalConfig.sep_module.length(), ".");
++  }
++  return result;
++}
++
++// Split a VCD hierarchy name into scope segments and a leaf name.
++// E.g., "core.alu.result" → {"core", "alu"}, "result"
++static void splitVcdName(const std::string& vcdName, std::vector<std::string>& scopes, std::string& leaf) {
++  scopes.clear();
++  size_t start = 0;
++  size_t dot;
++  while ((dot = vcdName.find('.', start)) != std::string::npos) {
++    scopes.push_back(vcdName.substr(start, dot - start));
++    start = dot + 1;
++  }
++  leaf = vcdName.substr(start);
++}
++
++static void emitVcdBinaryWrite(FILE* fp, const std::string& className, const std::string& cppName,
++                               int width, const std::string& vcdId, bool isArray, int arrayIdx) {
++  std::string accessor = cppName;
++  if (isArray) accessor += "[" + std::to_string(arrayIdx) + "]";
++
++  if (width == 1) {
++    fprintf(fp, "  fputc('0' + (int)(this->%s & 1), f); ", accessor.c_str());
++    fprintf(fp, "fputs(\"%s\\n\", f);\n", vcdId.c_str());
++  } else if (width <= 64) {
++    fprintf(fp, "  { uint64_t _v = (uint64_t)this->%s; fputs(\"b\", f);", accessor.c_str());
++    fprintf(fp, " for (int _i = %d; _i >= 0; _i--) fputc('0' + (int)((_v >> _i) & 1), f);", width - 1);
++    fprintf(fp, " fputs(\" %s\\n\", f); }\n", vcdId.c_str());
++  } else {
++    int words = ((width + 63) / 64);
++    fprintf(fp, "  { const uint64_t* _p = (const uint64_t*)&this->%s; fputs(\"b\", f);", accessor.c_str());
++    fprintf(fp, " for (int _w = %d; _w >= 0; _w--) {", words - 1);
++    fprintf(fp, " int _bits = (_w == %d) ? %d : 64;", words - 1, width - (words - 1) * 64);
++    fprintf(fp, " uint64_t _v = _p[_w];");
++    fprintf(fp, " for (int _i = _bits - 1; _i >= 0; _i--) fputc('0' + (int)((_v >> _i) & 1), f); }");
++    fprintf(fp, " fputs(\" %s\\n\", f); }\n", vcdId.c_str());
++  }
++}
++
++void graph::genVcdSupport(FILE* header) {
++  // 1. Collect VCD-eligible signals
++  std::vector<VcdSignal> signals;
++  std::set<Node*> visited;
++  int vcdIdx = 0;
++
++  auto collectNode = [&](Node* node) {
++    if (!isVcdEligible(node)) return;
++    if (visited.count(node)) return;
++    if (definedNode.find(node) == definedNode.end()) return;
++    visited.insert(node);
++
++    std::string vcdHier = nameToVcdHierarchy(node->name);
++
++    if (node->isArray()) {
++      int totalEntries = node->arrayEntryNum();
++      // Build suffix for each array element
++      std::vector<std::string> suffixes(totalEntries);
++      int num = totalEntries;
++      int pairNum = 1;
++      for (size_t d = 0; d < node->dimension.size(); d++) {
++        int suffixIdx = 0;
++        for (int l = 0; l < pairNum; l++) {
++          for (int j = 0; j < node->dimension[d]; j++) {
++            int suffixNum = num / node->dimension[d];
++            for (int k = 0; k < suffixNum; k++) {
++              suffixes[suffixIdx] += "[" + std::to_string(j) + "]";
++              suffixIdx++;
++            }
++          }
++        }
++        num = num / node->dimension[d];
++        pairNum *= node->dimension[d];
++      }
++      for (int i = 0; i < totalEntries; i++) {
++        VcdSignal sig;
++        sig.cppName = node->name + suffixes[i];
++        sig.vcdName = vcdHier + suffixes[i];
++        sig.width = node->width;
++        sig.vcdId = vcdIdFromIndex(vcdIdx++);
++        signals.push_back(sig);
++      }
++    } else {
++      VcdSignal sig;
++      sig.cppName = node->name;
++      sig.vcdName = vcdHier;
++      sig.width = node->width;
++      sig.vcdId = vcdIdFromIndex(vcdIdx++);
++      signals.push_back(sig);
++    }
++  };
++
++  for (SuperNode* super : sortedSuper) {
++    if (super->superType == SUPER_VALID || super->superType == SUPER_ASYNC_RESET) {
++      for (Node* n : super->member) collectNode(n);
++    }
++    if (super->superType == SUPER_EXTMOD) {
++      for (size_t i = 1; i < super->member.size(); i++) collectNode(super->member[i]);
++    }
++  }
++
++  if (signals.empty()) {
++    printf("[cppEmitter] VCD: no signals matched, skipping VCD support generation\n");
++    return;
++  }
++
++  // Sort by VCD name for proper scope nesting in the header
++  std::sort(signals.begin(), signals.end(), [](const VcdSignal& a, const VcdSignal& b) {
++    return a.vcdName < b.vcdName;
++  });
++  // Reassign VCD identifiers after sorting
++  for (size_t i = 0; i < signals.size(); i++) {
++    signals[i].vcdId = vcdIdFromIndex(i);
++  }
++
++  printf("[cppEmitter] VCD: emitting support for %zu signals\n", signals.size());
++
++  // 2. Emit the #define in the header
++  fprintf(header, "\n#define GSIM_VCD_SUPPORT 1\n");
++  fprintf(header, "static const int _vcd_signal_count = %zu;\n", signals.size());
++  fprintf(header, "void vcd_write_header(FILE* f);\n");
++  fprintf(header, "void vcd_dump_values(FILE* f, uint64_t time);\n");
++
++  // 3. Generate VCD source file
++  std::string vcdPath = globalConfig.OutputDir + "/" + name + "_vcd.cpp";
++  FILE* vcdFp = fopen(vcdPath.c_str(), "w");
++  assert(vcdFp != NULL);
++
++  fprintf(vcdFp, "#include \"%s.h\"\n", name.c_str());
++  fprintf(vcdFp, "#include <cstdio>\n\n");
++
++  // --- vcd_write_header ---
++  fprintf(vcdFp, "void S%s::vcd_write_header(FILE* f) {\n", name.c_str());
++  fprintf(vcdFp, "  fputs(\"$date\\n  GSIM VCD dump\\n$end\\n\", f);\n");
++  fprintf(vcdFp, "  fputs(\"$version\\n  GSIM\\n$end\\n\", f);\n");
++  fprintf(vcdFp, "  fputs(\"$timescale\\n  1ns\\n$end\\n\", f);\n");
++
++  // Build scope tree via sorted traversal
++  std::vector<std::string> currentScope;
++  for (const auto& sig : signals) {
++    std::vector<std::string> scopes;
++    std::string leaf;
++    splitVcdName(sig.vcdName, scopes, leaf);
++
++    // Find common prefix length
++    size_t common = 0;
++    while (common < currentScope.size() && common < scopes.size() &&
++           currentScope[common] == scopes[common]) {
++      common++;
++    }
++    // Close scopes that diverge
++    for (size_t i = currentScope.size(); i > common; i--) {
++      fprintf(vcdFp, "  fputs(\"$upscope $end\\n\", f);\n");
++    }
++    // Open new scopes
++    for (size_t i = common; i < scopes.size(); i++) {
++      fprintf(vcdFp, "  fputs(\"$scope module %s $end\\n\", f);\n", scopes[i].c_str());
++    }
++    currentScope = scopes;
++
++    fprintf(vcdFp, "  fputs(\"$var wire %d %s %s $end\\n\", f);\n",
++            sig.width, sig.vcdId.c_str(), leaf.c_str());
++  }
++  // Close remaining scopes
++  for (size_t i = currentScope.size(); i > 0; i--) {
++    fprintf(vcdFp, "  fputs(\"$upscope $end\\n\", f);\n");
++  }
++  fprintf(vcdFp, "  fputs(\"$enddefinitions $end\\n\", f);\n");
++  fprintf(vcdFp, "}\n\n");
++
++  // --- vcd_dump_values ---
++  fprintf(vcdFp, "void S%s::vcd_dump_values(FILE* f, uint64_t time) {\n", name.c_str());
++  fprintf(vcdFp, "  fprintf(f, \"#%%lu\\n\", (unsigned long)time);\n");
++
++  for (const auto& sig : signals) {
++    emitVcdBinaryWrite(vcdFp, "S" + name, sig.cppName, sig.width, sig.vcdId, false, 0);
++  }
++
++  fprintf(vcdFp, "}\n");
++
++  fclose(vcdFp);
++  printf("[cppEmitter] VCD: wrote %s\n", vcdPath.c_str());
++}
++
+ void graph::cppEmitter() {
+   for (SuperNode* super : sortedSuper) {
+     if (!super->instsEmpty() || super->superType == SUPER_EXTMOD || super->superType == SUPER_ASYNC_RESET) {
+@@ -928,6 +1205,11 @@ void graph::cppEmitter() {
+   fprintf(header, "void step();\n");
+   genStep(subStepIdxMax);
+ 
++  /* VCD waveform support */
++  if (globalConfig.EmitVcdSupport) {
++    genVcdSupport(header);
++  }
++
+   /* end of file */
+   fprintf(header, "};\n"
+                   "#endif\n");
+diff --git a/src/instsGenerator.cpp b/src/instsGenerator.cpp
+index b93920ca37b05cab442e0997678f2b36b38ace9b..a41aa0e0a3ab228720b7a5ebb62e62a3593e6f99 100644
+--- a/src/instsGenerator.cpp
++++ b/src/instsGenerator.cpp
+@@ -1360,8 +1360,16 @@ valInfo* ENode::instsPrintf() {
+   ret->status = VAL_VALID;
+   std::string printfInst = format("gprintf(%s", strVal.c_str());
+   for (size_t i = 0; i < getChildNum(); i ++) {
+-    printfInst += ", " + std::to_string(ChildInfo(i, typeWidth));
+-    printfInst += ", " + ChildInfo(i, valStr);
++    int width = ChildInfo(i, typeWidth);
++    printfInst += ", " + std::to_string(width);
++    if (width <= 64) {
++      printfInst += ", " + ChildInfo(i, valStr);
++    } else {
++      // Wider than 64 bits: pass 64-bit words, most significant first, so
++      // gprintf reads plain uint64_t varargs whatever the width.
++      for (int k = (width + 63) / 64 - 1; k >= 0; k --)
++        printfInst += format(", (uint64_t)((%s) >> %d)", ChildInfo(i, valStr).c_str(), 64 * k);
++    }
+   }
+   printfInst += "); fflush(stdout);";
+ 
+diff --git a/src/main.cpp b/src/main.cpp
+index 7e29c61ce49fa8f1b9122e97460bc701a40114a4..0a746a7bf2bebfc9c2cecaacdea29facb7fbdeba 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -46,6 +46,8 @@ Config::Config() {
+   MergeWhenSize = 5;
+   When2muxBound = 2;
+   LogLevel = 0;
++  EmitVcdSupport = false;
++  ReportClockDomains = false;
+ }
+ Config globalConfig;
+ 
+@@ -115,6 +117,11 @@ static void printUsage(const char* ProgName) {
+             << "      --dump-stages=a,b,c          Dump only the listed stages (e.g., Init,TopoSort,AliasAnalysis).\n"
+             << "      --dump-assign-tree           Include assignTree structure in JSON dump (can be large).\n"
+             << "      --dump-const-status          Dump per-node constant-analysis status before removing constants.\n"
++            << "      --emit-vcd-support           Emit VCD waveform support methods in the generated model.\n"
++            << "      --vcd-scope=[path]           Limit VCD signals to the given scope (repeatable; default: all).\n"
++            << "      --clock-period=[name:N]      Period of clock-root [name], relative (repeatable; gcd-normalised).\n"
++            << "      --report-clock-domains       Print the inferred clock domains, then exit without compiling.\n"
++            << "      --clock-gate=[defname]       Treat this extmodule as a clock gate (repeatable).\n"
+             ;
+ }
+ 
+@@ -143,6 +150,11 @@ static char* parseCommandLine(int argc, char** argv) {
+     OPT_DUMP_STAGES,
+     OPT_DUMP_ASSIGN_TREE,
+     OPT_DUMP_CONST_STATUS,
++    OPT_EMIT_VCD_SUPPORT,
++    OPT_VCD_SCOPE,
++    OPT_CLOCK_PERIOD,
++    OPT_REPORT_CLOCK_DOMAINS,
++    OPT_CLOCK_GATE,
+   };
+ 
+   const struct option Table[] = {
+@@ -162,6 +174,11 @@ static char* parseCommandLine(int argc, char** argv) {
+       {"dump-stages", required_argument, nullptr, 0},
+       {"dump-assign-tree", no_argument, nullptr, 0},
+       {"dump-const-status", no_argument, nullptr, 0},
++      {"emit-vcd-support", no_argument, nullptr, 0},
++      {"vcd-scope", required_argument, nullptr, 0},
++      {"clock-period", required_argument, nullptr, 0},
++      {"report-clock-domains", no_argument, nullptr, 0},
++      {"clock-gate", required_argument, nullptr, 0},
+       {nullptr, no_argument, nullptr, 0},
+   };
+ 
+@@ -222,6 +239,36 @@ static char* parseCommandLine(int argc, char** argv) {
+                 case OPT_DUMP_CONST_STATUS:
+                   globalConfig.DumpConstStatus = true;
+                   break;
++                case OPT_EMIT_VCD_SUPPORT:
++                  globalConfig.EmitVcdSupport = true;
++                  break;
++                case OPT_VCD_SCOPE:
++                  globalConfig.VcdScopes.push_back(optarg);
++                  break;
++                case OPT_CLOCK_PERIOD: {
++                  /* <clock-root-name>:<period>; period is relative, any unit */
++                  std::string arg(optarg);
++                  size_t colon = arg.rfind(':');
++                  if (colon == std::string::npos || colon == 0) {
++                    std::cerr << "--clock-period expects <name>:<period>, got '"
++                              << arg << "'\n";
++                    std::cout.flush(); fflush(nullptr); _exit(EXIT_FAILURE);
++                  }
++                  int period = std::atoi(arg.c_str() + colon + 1);
++                  if (period <= 0) {
++                    std::cerr << "--clock-period: period must be positive, got '"
++                              << arg << "'\n";
++                    std::cout.flush(); fflush(nullptr); _exit(EXIT_FAILURE);
++                  }
++                  globalConfig.ClockPeriods[arg.substr(0, colon)] = period;
++                  break;
++                }
++                case OPT_REPORT_CLOCK_DOMAINS:
++                  globalConfig.ReportClockDomains = true;
++                  break;
++                case OPT_CLOCK_GATE:
++                  globalConfig.ClockGateModules.insert(optarg);
++                  break;
+                 default: printUsage(argv[0]); std::cout.flush(); fflush(nullptr); _exit(EXIT_SUCCESS);
+               }
+               break;
+diff --git a/src/splitNodes.cpp b/src/splitNodes.cpp
+index 43c47394208008e594212f420eddb53638755d9f..ff0c2627acbc3e86ea09b5d5ec17f4513ebb6858 100644
+--- a/src/splitNodes.cpp
++++ b/src/splitNodes.cpp
+@@ -271,10 +271,15 @@ NodeComponent* ENode::inferComponent(Node* n) {
+     case OP_TAIL:
+       ret = childComp[0]->getbits(values[0]-1, 0);
+       break;
+-    case OP_SHL:
+-      ret = childComp[0]->dup();
+-      ret->addElementAll(new NodeElement("0", 16, values[0] - 1, 0));
++    case OP_SHL: {
++      // usedBits may retain fewer bits than the shift amount. In that case
++      // the operand is entirely shifted out and only width zero bits remain.
++      int zeroWidth = MIN(values[0], width);
++      ret = width > values[0] ? childComp[0]->dup() : new NodeComponent();
++      if (zeroWidth > 0)
++        ret->addElementAll(new NodeElement("0", 16, zeroWidth - 1, 0));
+       break;
++    }
+     case OP_SHR:
+       ret = childComp[0]->getbits(childComp[0]->width - 1, values[0]);
+       break;

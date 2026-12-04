@@ -1,0 +1,70 @@
+# GSIM-capable Chipyard build worker.
+#
+# Extends the Chia Chipyard image (chia-chisel-build) with a pinned OpenXiangShan/gsim checkout,
+# the patches in dockerfiles/gsim-patches/ applied on top, Clang 19, and a
+# prebuilt GSIM compiler at /opt/gsim. Used by chia.chipyard.GsimBuildNode
+# (resource "chipyard") and GsimRunNode (resource "verilator_run").
+#
+# Build (from the chia repo root):
+#
+#   docker buildx build \
+#       -f dockerfiles/GsimDockerfile \
+#       -t ghcr.io/ucb-bar/chia-gsim:latest .
+#
+# To move the pin: update GSIM_COMMIT and regenerate the patches against it,
+# so that applying them in order still reproduces the intended tree.
+
+ARG BASE_IMAGE=ghcr.io/ucb-bar/chia-chisel-build:latest
+FROM ${BASE_IMAGE}
+
+ARG GSIM_REPO=https://github.com/OpenXiangShan/gsim.git
+ARG GSIM_COMMIT=d8b0eb7db4909e9de248543e1a82946f7678549d
+ARG GSIM_BUILD_JOBS=16
+
+USER root
+
+# GSIM requires Clang 19+, GMP, flex, and bison. Ubuntu 22.04 does not ship
+# Clang 19 in its base archive, so install it through LLVM's apt bootstrap.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bison \
+        ca-certificates \
+        flex \
+        git \
+        gnupg \
+        libfl-dev \
+        libgmp-dev \
+        lsb-release \
+        software-properties-common \
+        time \
+        wget \
+    && wget -q https://apt.llvm.org/llvm.sh -O /tmp/llvm.sh \
+    && chmod +x /tmp/llvm.sh \
+    && /tmp/llvm.sh 19 \
+    && rm -f /tmp/llvm.sh \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY dockerfiles/gsim-patches/ /tmp/gsim-patches/
+
+# Fetch exactly the pinned upstream revision, apply the patches in name
+# order, and prebuild the reusable compiler. Per-design generated model files
+# remain isolated by GsimBuildNode.
+RUN git init /opt/gsim \
+    && GIT_CONFIG_GLOBAL=/dev/null git -C /opt/gsim remote add origin "${GSIM_REPO}" \
+    && GIT_CONFIG_GLOBAL=/dev/null git -C /opt/gsim fetch --depth 1 origin "${GSIM_COMMIT}" \
+    && GIT_CONFIG_GLOBAL=/dev/null git -C /opt/gsim checkout --detach FETCH_HEAD \
+    && test "$(git -C /opt/gsim rev-parse HEAD)" = "${GSIM_COMMIT}" \
+    && for p in /tmp/gsim-patches/*.patch; do \
+           echo "applying ${p}" \
+           && git -C /opt/gsim apply --whitespace=nowarn "${p}" || exit 1; \
+       done \
+    && rm -rf /tmp/gsim-patches \
+    && make -C /opt/gsim -j "${GSIM_BUILD_JOBS}" STATIC=1 build-gsim \
+    && /opt/gsim/build/gsim/gsim --version \
+    && chown -R ray:users /opt/gsim
+
+ENV GSIM_PATH=/opt/gsim
+
+USER ray
+ENV HOME=/home/ray
+WORKDIR /home/ray

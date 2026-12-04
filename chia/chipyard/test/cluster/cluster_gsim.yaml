@@ -1,6 +1,6 @@
 # Minimal Ray cluster for the live gsim test (test_gsim_live.py).
 #
-# Every worker runs ghcr.io/ucb-chia/chia-gsim-build:latest -- the image with a
+# Every worker runs ghcr.io/ucb-bar/chia-gsim:latest -- the image with a
 # prebuilt gsim at /opt/gsim plus a Chipyard checkout at /home/ray/chipyard --
 # and advertises BOTH resources the gsim nodes schedule on:
 #   * "chipyard"      -> GsimBuildNode.build  (elaborate + compile + link)
@@ -9,8 +9,8 @@
 #
 # Bring it up, then point the test at it:
 #   ray up chia/chipyard/test/cluster/cluster_gsim.yaml
-#   RAY_ADDRESS=auto pytest chia/chipyard/test/test_gsim_live.py -s \
-#       --workload /path/to/hello.riscv
+#   # set WORKLOAD (a .riscv ELF) at the top of test_gsim_live.py, then
+#   pytest chia/chipyard/test/test_gsim_live.py -s
 #
 # Fill in the <PLACEHOLDERS> (head/worker hostnames, ssh key) for your site.
 
@@ -41,8 +41,8 @@ available_node_types:
         min_workers: 1
         max_workers: 1
         docker:
-            image: "ghcr.io/ucb-chia/chia-gsim-build:latest"
-            container_name: "chia-gsim-build-${USER}"
+            image: "ghcr.io/ucb-bar/chia-gsim:latest"
+            container_name: "chia-gsim-${USER}"
             pull_before_run: True
             pull_timeout: 3600
             run_options:
