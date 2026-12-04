@@ -92,6 +92,32 @@ class ChiaFunction:
 
         tool = MyTool()
         ref = tool.do_work.chia_remote(tool, x=5)
+
+    Besides Ray's options, two chia-only options attach
+    :class:`~chia.base.pid_listener.PIDListener` instances to remote calls::
+
+        @ChiaFunction(resources={"verilator_run": 1},
+                      pid_listeners=[MemorySampler()], pid_listener_interval_s=5.0)
+        def run(...): ...
+
+        run.options(pid_listeners=[MemorySampler(include_children=False)]).chia_remote(...)
+
+    * ``pid_listeners``: a list of ``PIDListener`` instances (or one). On the
+      worker, each gets ``pid`` set to the worker process, is started just
+      before the function runs and stopped just after, and its ``summary()``
+      is filed in the task's profiler event as ``extra[listener.key]``
+      (``"<ClassName>_<4-digit id>"``). With profiling off, or when the
+      function raises, the summaries are logged at INFO instead.
+    * ``pid_listener_interval_s``: if given, overrides every listener's
+      ``interval_s``.
+
+    Each call gets its own copy of the listeners, so the decorator's instances
+    are templates and are never started. A direct (in-process) call runs the
+    decorator's listeners too, with ``pid`` set to the calling process -- which
+    then also counts anything else that process does meanwhile, such as other
+    threads of a driver; its summaries go into the ``local_end`` event.
+    ``.options(pid_listeners=...)`` applies to remote calls only. Bypassed
+    calls run no listeners (the function itself never runs).
     """
 
     def __init__(self, **kwargs):
@@ -103,21 +129,28 @@ class ChiaFunction:
         ``runtime_env``, ``name``, ``namespace``, ``lifetime``, etc.
         See Ray documentation for the full list.
         """
-        self.options = {k: v for k, v in kwargs.items() if v is not None}
+        opts = {k: v for k, v in kwargs.items() if v is not None}
+        self.options, self.chia_options = _split_chia_options(opts)
 
     def __call__(self, func: Callable[P, R]) -> ChiaWrapped[P, R]:
         options_dict = self.options
+        chia_options = self.chia_options
 
         @functools.wraps(func)
         def _wrapper(*args, **kwargs):
             from chia.trace.profiler import get_profiler
             profiler = get_profiler()
-            if profiler.enabled:
-                info = profiler.on_local_start(func, args, kwargs)
+            info = profiler.on_local_start(func, args, kwargs) if profiler.enabled else None
+            listeners = _start_pid_listeners(_local_listener_hooks(chia_options))
+            succeeded = False
+            try:
                 result = func(*args, **kwargs)
+                succeeded = True
+            finally:
+                _stop_pid_listeners(listeners, profiler if succeeded else None)
+            if info is not None:
                 profiler.on_local_end(info, result)
-                return result
-            return func(*args, **kwargs)
+            return result
 
         # Treat the wrapped closure as a ChiaWrapped instance so attribute
         # assignments below typecheck against the Protocol.
@@ -125,6 +158,7 @@ class ChiaFunction:
 
         wrapper._chia_original = func
         wrapper._chia_options = options_dict
+        wrapper._chia_pid_listeners = chia_options.get("pid_listeners", [])
         wrapper._chia_remote_func = None  # lazy init
         wrapper._chia_remote_profiled = False  # tracks trampoline variant
 
@@ -174,7 +208,7 @@ class ChiaFunction:
             display_name = kwargs.pop("_chia_display_name", None)
             # Read the cache key before _try_bypass pops _chia_tag from kwargs.
             cache_tag = kwargs.get("_chia_tag")
-            hooks = _pop_chia_hooks(kwargs)
+            hooks = _attach_pid_listeners(_pop_chia_hooks(kwargs), chia_options)
             ref = _try_bypass(args, kwargs, options_dict)
             if ref is not None:
                 return _maybe_wrap_cache(ref, func.__qualname__, cache_tag)
@@ -229,14 +263,17 @@ class ChiaFunction:
             """Return a handle whose ``.remote()`` merges *override_opts* on
             top of the decorator-level options — mirroring Ray's
             ``func.options(...).remote(...)`` pattern."""
-            merged = {**options_dict, **{k: v for k, v in override_opts.items() if v is not None}}
+            override_ray, override_chia = _split_chia_options(
+                {k: v for k, v in override_opts.items() if v is not None})
+            merged = {**options_dict, **override_ray}
+            merged_chia = {**chia_options, **override_chia}
 
             class _RemoteHandle:
                 def chia_remote(self, *args, **kwargs):
                     display_name = kwargs.pop("_chia_display_name", None)
                     # Read the cache key before _try_bypass pops _chia_tag.
                     cache_tag = kwargs.get("_chia_tag")
-                    hooks = _pop_chia_hooks(kwargs)
+                    hooks = _attach_pid_listeners(_pop_chia_hooks(kwargs), merged_chia)
                     ref = _try_bypass(args, kwargs, merged)
                     if ref is not None:
                         return _maybe_wrap_cache(ref, func.__qualname__, cache_tag)
@@ -364,6 +401,109 @@ def _run_chia_cleanup(hooks):
             )
 
 
+# ---------------------------------------------------------------------------
+# PID listeners (chia-only options; see the ChiaFunction docstring)
+# ---------------------------------------------------------------------------
+
+_CHIA_ONLY_OPTIONS = ("pid_listeners", "pid_listener_interval_s")
+
+
+def _split_chia_options(opts: dict) -> tuple[dict, dict]:
+    """Split *opts* into (Ray options, validated chia-only options)."""
+    ray_opts = {k: v for k, v in opts.items() if k not in _CHIA_ONLY_OPTIONS}
+    chia_opts = {k: opts[k] for k in _CHIA_ONLY_OPTIONS if k in opts}
+    if "pid_listeners" in chia_opts:
+        from chia.base.pid_listener import PIDListener
+        listeners = chia_opts["pid_listeners"]
+        if isinstance(listeners, PIDListener):
+            listeners = [listeners]
+        listeners = list(listeners)
+        for listener in listeners:
+            if not isinstance(listener, PIDListener):
+                raise TypeError(
+                    f"pid_listeners must hold PIDListener instances, got {listener!r}")
+        if len({id(listener) for listener in listeners}) != len(listeners):
+            raise ValueError("pid_listeners lists the same instance more than once")
+        chia_opts["pid_listeners"] = listeners
+    interval = chia_opts.get("pid_listener_interval_s")
+    if interval is not None and (not isinstance(interval, (int, float)) or interval <= 0):
+        raise ValueError(f"pid_listener_interval_s must be > 0, got {interval!r}")
+    return ray_opts, chia_opts
+
+
+def _attach_pid_listeners(hooks, chia_opts):
+    """Add the listeners from *chia_opts* to the hooks dict sent to the worker
+    (creating one if there were no setup/cleanup hooks)."""
+    listeners = chia_opts.get("pid_listeners")
+    if not listeners:
+        return hooks
+    if hooks is None:
+        hooks = {"setup": None, "setup_args": (), "cleanup": None, "cleanup_args": ()}
+    hooks["pid_listeners"] = listeners
+    hooks["pid_listener_interval_s"] = chia_opts.get("pid_listener_interval_s")
+    return hooks
+
+
+def _local_listener_hooks(chia_opts):
+    """Hooks for a direct (in-process) call: fresh copies of the decorator's
+    listeners, so the templates are never started and concurrent calls never
+    share an instance -- the same semantics as a remote call's pickled copy."""
+    listeners = chia_opts.get("pid_listeners")
+    if not listeners:
+        return None
+    import copy
+    return {"pid_listeners": [copy.deepcopy(listener) for listener in listeners],
+            "pid_listener_interval_s": chia_opts.get("pid_listener_interval_s")}
+
+
+def _start_pid_listeners(hooks) -> list:
+    """Point this task's listeners at the worker process and start them.
+    A listener that fails to start is logged and skipped. Returns the started
+    ones, with unique keys (a clashing 4-digit id is re-drawn)."""
+    listeners = (hooks or {}).get("pid_listeners") or []
+    if not listeners:
+        return []
+    import os
+    import random
+    interval = hooks.get("pid_listener_interval_s")
+    started, keys = [], set()
+    for listener in listeners:
+        while listener.key in keys:
+            listener.listener_id = random.randint(1000, 9999)
+        try:
+            listener.pid = os.getpid()
+            if interval is not None:
+                listener.interval_s = interval
+            listener.start()
+        except Exception:  # noqa: BLE001 -- a listener must not fail its task
+            _logger.warning("pid listener %s failed to start; skipping",
+                            listener.key, exc_info=True)
+            continue
+        keys.add(listener.key)
+        started.append(listener)
+    return started
+
+
+def _stop_pid_listeners(listeners, profiler=None) -> None:
+    """Stop *listeners* and report each summary under its key: into the
+    profiler event when *profiler* is given and enabled, else to the log."""
+    if not listeners:
+        return
+    summaries = {}
+    for listener in listeners:
+        try:
+            listener.stop()
+            summaries[listener.key] = listener.summary()
+        except Exception:  # noqa: BLE001 -- best-effort
+            _logger.warning("pid listener %s failed to stop/summarize",
+                            listener.key, exc_info=True)
+    if profiler is not None and profiler.enabled:
+        profiler.add_info(summaries)
+    else:
+        for key, summary in summaries.items():
+            _logger.info("pid listener %s: %s", key, summary)
+
+
 def _try_proxy(func, opts, bypass_state, hooks, args, kwargs, display_name):
     """Relay this dispatch through the head's DispatchProxy when running on a
     reverse-tunneled worker, which cannot lease workers on LAN raylets (see
@@ -411,7 +551,11 @@ def _chia_trampoline(func, _chia_bypass_state_, _chia_hooks_, *args, **kwargs):
     _run_chia_setup(_chia_hooks_)
     try:
         with _pid_tracking_scope():
-            return func(*args, **kwargs)
+            listeners = _start_pid_listeners(_chia_hooks_)
+            try:
+                return func(*args, **kwargs)
+            finally:
+                _stop_pid_listeners(listeners)
     finally:
         _run_chia_cleanup(_chia_hooks_)
 
@@ -466,10 +610,19 @@ def _chia_trampoline_profiled(func, call_id, dispatch_meta, _chia_bypass_state_,
     _run_chia_setup(_chia_hooks_)
     try:
         with _pid_tracking_scope():
+            listeners = _start_pid_listeners(_chia_hooks_)
+            succeeded = False
             t0 = _time.perf_counter()
-            result = func(*args, **kwargs)
+            try:
+                result = func(*args, **kwargs)
+                elapsed = _time.perf_counter() - t0
+                succeeded = True
+            finally:
+                # Summaries go into the event only when it is emitted (func
+                # returned); otherwise they are logged, so nothing is left in
+                # the thread-local extra for the worker's next task.
+                _stop_pid_listeners(listeners, profiler if succeeded else None)
             extra = profiler._pop_extra()
-            elapsed = _time.perf_counter() - t0
         end_ts = _time.time()  # wall-clock end timestamp
 
         # Emit the complete event from the worker at the actual end time.
