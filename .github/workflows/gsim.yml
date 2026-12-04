@@ -1,7 +1,8 @@
 name: GSIM Image
 
 # Builds dockerfiles/GsimDockerfile on top of chia-chisel-build: a pinned
-# OpenXiangShan/gsim with dockerfiles/gsim-patches applied, built at /opt/gsim.
+# OpenXiangShan/gsim with the ucb-bar/gsim-patches patches applied, built at
+# /opt/gsim.
 # Must run after the Chipyard image.
 
 on:

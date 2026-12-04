@@ -1,9 +1,10 @@
 # GSIM-capable Chipyard build worker.
 #
-# Extends the Chia Chipyard image (chia-chisel-build) with a pinned OpenXiangShan/gsim checkout,
-# the patches in dockerfiles/gsim-patches/ applied on top, Clang 19, and a
-# prebuilt GSIM compiler at /opt/gsim. Used by chia.chipyard.GsimBuildNode
-# (resource "chipyard") and GsimRunNode (resource "verilator_run").
+# Extends the Chia Chipyard image (chia-chisel-build) with a pinned
+# OpenXiangShan/gsim checkout, the patches from a pinned ucb-bar/gsim-patches
+# commit applied on top, Clang 19, and a prebuilt GSIM compiler at /opt/gsim.
+# Used by chia.chipyard.GsimBuildNode (resource "chipyard") and GsimRunNode
+# (resource "verilator_run").
 #
 # Build (from the chia repo root):
 #
@@ -11,14 +12,16 @@
 #       -f dockerfiles/GsimDockerfile \
 #       -t ghcr.io/ucb-bar/chia-gsim:latest .
 #
-# To move the pin: update GSIM_COMMIT and regenerate the patches against it,
-# so that applying them in order still reproduces the intended tree.
+# To move either pin: update GSIM_COMMIT and/or GSIM_PATCHES_COMMIT together,
+# so the patches at that commit apply cleanly to that gsim revision.
 
 ARG BASE_IMAGE=ghcr.io/ucb-bar/chia-chisel-build:latest
 FROM ${BASE_IMAGE}
 
 ARG GSIM_REPO=https://github.com/OpenXiangShan/gsim.git
 ARG GSIM_COMMIT=d8b0eb7db4909e9de248543e1a82946f7678549d
+ARG GSIM_PATCHES_REPO=https://github.com/ucb-bar/gsim-patches.git
+ARG GSIM_PATCHES_COMMIT=e8c4db0ea7ea0220d7cfe49fcf9ce04b3e9b6859
 ARG GSIM_BUILD_JOBS=16
 
 USER root
@@ -44,16 +47,19 @@ RUN apt-get update \
     && rm -f /tmp/llvm.sh \
     && rm -rf /var/lib/apt/lists/*
 
-COPY dockerfiles/gsim-patches/ /tmp/gsim-patches/
-
-# Fetch exactly the pinned upstream revision, apply the patches in name
-# order, and prebuild the reusable compiler. Per-design generated model files
-# remain isolated by GsimBuildNode.
+# Fetch exactly the pinned upstream revision and the pinned patch set, apply
+# the patches in name order, and prebuild the reusable compiler. Per-design
+# generated model files remain isolated by GsimBuildNode.
 RUN git init /opt/gsim \
     && GIT_CONFIG_GLOBAL=/dev/null git -C /opt/gsim remote add origin "${GSIM_REPO}" \
     && GIT_CONFIG_GLOBAL=/dev/null git -C /opt/gsim fetch --depth 1 origin "${GSIM_COMMIT}" \
     && GIT_CONFIG_GLOBAL=/dev/null git -C /opt/gsim checkout --detach FETCH_HEAD \
     && test "$(git -C /opt/gsim rev-parse HEAD)" = "${GSIM_COMMIT}" \
+    && git init /tmp/gsim-patches \
+    && GIT_CONFIG_GLOBAL=/dev/null git -C /tmp/gsim-patches remote add origin "${GSIM_PATCHES_REPO}" \
+    && GIT_CONFIG_GLOBAL=/dev/null git -C /tmp/gsim-patches fetch --depth 1 origin "${GSIM_PATCHES_COMMIT}" \
+    && GIT_CONFIG_GLOBAL=/dev/null git -C /tmp/gsim-patches checkout --detach FETCH_HEAD \
+    && test "$(git -C /tmp/gsim-patches rev-parse HEAD)" = "${GSIM_PATCHES_COMMIT}" \
     && for p in /tmp/gsim-patches/*.patch; do \
            echo "applying ${p}" \
            && git -C /opt/gsim apply --whitespace=nowarn "${p}" || exit 1; \
