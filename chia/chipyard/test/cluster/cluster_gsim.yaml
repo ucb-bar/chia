@@ -1,0 +1,85 @@
+# Minimal Ray cluster for the live gsim test (test_gsim_live.py).
+#
+# Every worker runs ghcr.io/ucb-bar/chia-gsim:latest -- the image with a
+# prebuilt gsim at /opt/gsim plus a Chipyard checkout at /home/ray/chipyard --
+# and advertises BOTH resources the gsim nodes schedule on:
+#   * "chipyard"      -> GsimBuildNode.build  (elaborate + compile + link)
+#   * "verilator_run" -> GsimRunNode.run      (execute the emulator)
+# One node type carries both so build and run land on the same small pool.
+#
+# Bring it up, then point the test at it:
+#   ray up chia/chipyard/test/cluster/cluster_gsim.yaml
+#   # set WORKLOAD (a .riscv ELF) at the top of test_gsim_live.py, then
+#   pytest chia/chipyard/test/test_gsim_live.py -s
+#
+# Fill in the <PLACEHOLDERS> (head/worker hostnames, ssh key) for your site.
+
+cluster_name: gsim
+
+# On-prem, manually-managed nodes. Swap to an aws/gcp provider for cloud.
+provider:
+    type: local
+    head_ip: 127.0.0.1
+    worker_ips: [127.0.0.1]   # add more hosts to grow the build/run pool
+
+auth:
+    ssh_user: ${USER}
+    ssh_private_key: ~/.ssh/id_ed25519   # <PLACEHOLDER>
+
+# Manually-managed cluster: Ray starts on every listed node.
+min_workers: 1
+max_workers: 1
+upscaling_speed: 1.0
+idle_timeout_minutes: 10
+
+available_node_types:
+    gsim:
+        # 1 build slot + a handful of run slots per machine. Raise verilator_run
+        # to fan more workloads onto one node; keep chipyard at 1 (a BOOM build
+        # is heavy).
+        resources: {"chipyard": 1, "verilator_run": 8}
+        min_workers: 1
+        max_workers: 1
+        docker:
+            image: "ghcr.io/ucb-bar/chia-gsim:latest"
+            container_name: "chia-gsim-${USER}"
+            pull_before_run: True
+            pull_timeout: 3600
+            run_options:
+                - --ulimit nofile=65536:65536
+                - --shm-size=10.24gb
+                # Forward the host SSH agent so in-container git (chipyard
+                # submodules / pulls) can reach private repos.
+                - "-v $SSH_AUTH_SOCK:/ssh-agent"
+                - "-e SSH_AUTH_SOCK=/ssh-agent"
+        compatible_ips: [127.0.0.1]
+
+head_node_type: gsim
+
+file_mounts: {}
+cluster_synced_files: []
+file_mounts_sync_continuously: False
+rsync_exclude:
+    - "**/.git"
+    - "**/.git/**"
+rsync_filter:
+    - ".gitignore"
+
+initialization_commands: []
+setup_commands: []
+head_setup_commands: []
+worker_setup_commands: []
+
+# Activate the chia conda env before starting Ray so the workers import chia.
+head_env_commands: ["source ~/.bashrc && conda activate chia_env"]
+
+head_start_ray_commands:
+    - ray stop
+    - >-
+        ulimit -c unlimited &&
+        ray start --head --port=6379 --include-dashboard=True
+        --dashboard-agent-listen-port=0
+
+worker_start_ray_commands:
+    - ray stop
+    - ray start --address=$RAY_HEAD_IP:6379 --dashboard-agent-listen-port=0
