@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import fcntl
 import json
 import logging
 import os
@@ -488,6 +489,9 @@ class ClaudeCodeLLM(LLMCallBase):
         self.base_config_dir = base_config_dir
         self._memory_archive: Optional[bytes] = memory_archive
         self._private_dir: Optional[str] = None
+        # Login sync thread for the private dir (see _sync_login_files).
+        self._login_sync_stop: Optional[threading.Event] = None
+        self._login_sync_thread: Optional[threading.Thread] = None
 
         self._log_dir = log_dir
         self._logging_resource = logging_resource
@@ -923,6 +927,7 @@ class ClaudeCodeLLM(LLMCallBase):
         self._private_dir = private
         self.logger.debug("private CLAUDE_CONFIG_DIR %s (base %s, memory %d bytes)",
                           private, base, len(self._memory_archive or b""))
+        self._start_login_sync(private, base)
 
     def _capture_memory(self, cli: Optional[ClaudeCodeQueryResult] = None) -> None:
         """Archive the run's memory dir onto this instance (and *cli*)."""
@@ -932,22 +937,124 @@ class ClaudeCodeLLM(LLMCallBase):
         if cli is not None:
             cli.memory_archive = self._memory_archive
 
+    # ------------------------------------------------------------------
+    # Login sync for the private config dir
+    #
+    # The private dir holds a *symlink* to the base dir's .credentials.json,
+    # so every session on an account shares one login. When the CLI refreshes
+    # its OAuth token it writes a temp file and renames it over the symlink,
+    # leaving this session with a private copy. OAuth refresh tokens rotate:
+    # after the refresh every other session's token is dead, and with several
+    # long sessions on one account (e.g. a lead agent whose single prompt runs
+    # for hours plus its subagents) the next refresh by one of them fails with
+    # "OAuth session expired and could not be refreshed".
+    #
+    # So while a run is active a thread watches the private dir. As soon as a
+    # login file stops being a symlink, the refreshed copy is written back to
+    # the base dir (only if it is newer, under a lock) and the symlink is
+    # restored, so all sessions read the newest login again within seconds.
+    # ------------------------------------------------------------------
+
+    _LOGIN_FILES = (".credentials.json",)
+    _LOGIN_SYNC_INTERVAL_S = 5.0
+
+    def _start_login_sync(self, private: str, base: str) -> None:
+        self._stop_login_sync()
+        if not any(os.path.islink(os.path.join(private, n)) for n in self._LOGIN_FILES):
+            return   # nothing seeded from base: nothing to keep in sync
+        stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.wait(self._LOGIN_SYNC_INTERVAL_S):
+                try:
+                    self._sync_login_files(private, base, relink=True)
+                except Exception as exc:   # never let the watcher kill a run
+                    self.logger.warning("login sync failed: %s", exc)
+
+        thread = threading.Thread(target=loop, name="chia-login-sync", daemon=True)
+        thread.start()
+        self._login_sync_stop, self._login_sync_thread = stop, thread
+
+    def _stop_login_sync(self) -> None:
+        stop = getattr(self, "_login_sync_stop", None)
+        thread = getattr(self, "_login_sync_thread", None)
+        if stop is not None:
+            stop.set()
+        if thread is not None:
+            thread.join(timeout=2 * self._LOGIN_SYNC_INTERVAL_S)
+        self._login_sync_stop = self._login_sync_thread = None
+
+    def _sync_login_files(self, private: str, base: str, relink: bool) -> None:
+        """Write refreshed private login files back to *base*; optionally re-link them."""
+        for name in self._LOGIN_FILES:
+            dst, src = os.path.join(private, name), os.path.join(base, name)
+            if os.path.islink(dst) or not os.path.isfile(dst):
+                continue
+            self._write_back_login(dst, src)
+            if relink and os.path.isfile(src):
+                tmp = f"{dst}.chia-relink"
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
+                os.symlink(src, tmp)
+                os.replace(tmp, dst)   # atomic: the CLI never sees a missing file
+
+    @staticmethod
+    def _login_expiry(path: str) -> Optional[float]:
+        """``claudeAiOauth.expiresAt`` of a credentials file, or None if unreadable."""
+        try:
+            with open(path) as fh:
+                exp = json.load(fh).get("claudeAiOauth", {}).get("expiresAt")
+            return float(exp) if exp is not None else None
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+    def _write_back_login(self, dst: str, src: str) -> None:
+        """Copy the private login *dst* over the base login *src* unless it is older.
+
+        Locked so concurrent sessions on one account do not interleave writes;
+        the expiry check keeps a session that refreshed earlier (and finished
+        later) from overwriting a newer, still-valid login with a dead one.
+        """
+        new_exp = self._login_expiry(dst)   # the CLI writes by rename: never partial
+        lock_path = os.path.join(os.path.dirname(src), ".credentials.chia-lock")
+        with open(lock_path, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                old_exp = self._login_expiry(src)
+                if new_exp is not None and old_exp is not None and new_exp <= old_exp:
+                    return   # base already holds this login or a newer one
+                tmp = f"{src}.chia-tmp-{os.getpid()}"
+                shutil.copyfile(dst, tmp)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, src)
+                self.logger.info("wrote refreshed login back to %s", src)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
     def _exit_private_config(self) -> None:
         """Harvest memory, write back replaced login files, delete the private dir."""
         private = self._private_dir
         if private is None:
             return
+        self._stop_login_sync()
         try:
             self._capture_memory()
             base = (self.base_config_dir or os.environ.get("CLAUDE_CONFIG_DIR")
                     or os.path.join(os.path.expanduser("~"), ".claude"))
+            try:
+                self._sync_login_files(private, base, relink=False)
+            except Exception as exc:
+                self.logger.warning("could not write login back to %s: %s", base, exc)
             for name in os.listdir(private):
                 dst = os.path.join(private, name)
                 src = os.path.join(base, name)
                 # A seeded symlink the CLI replaced by a real file (atomic
-                # rewrite, e.g. a refreshed OAuth token) must reach the base
-                # dir or the next run would start from a stale login.
+                # rewrite) must reach the base dir or the next run would start
+                # from stale state. Login files are handled above (newer only).
                 if (name != ".claude.json" and name not in self._CONFIG_EXCLUDE
+                        and name not in self._LOGIN_FILES
                         and os.path.isfile(dst) and not os.path.islink(dst)
                         and os.path.isfile(src)):
                     try:

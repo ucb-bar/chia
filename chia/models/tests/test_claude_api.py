@@ -1149,6 +1149,61 @@ def test_private_config_writes_back_replaced_credentials(tmp_path, monkeypatch):
     assert (base / ".credentials.json").read_text() == '{"tok": "refreshed"}'
 
 
+def _oauth(path, expires_at, token):
+    """Write a credentials file the way the CLI does: temp file + rename."""
+    tmp = f"{path}.clitmp"
+    with open(tmp, "w") as fh:
+        json.dump({"claudeAiOauth": {"refreshToken": token, "expiresAt": expires_at}}, fh)
+    os.replace(tmp, path)
+
+
+def _token(path):
+    with open(path) as fh:
+        return json.load(fh)["claudeAiOauth"]["refreshToken"]
+
+
+def test_private_config_login_sync_shares_refresh_mid_run(tmp_path, monkeypatch):
+    """A refresh by one live session reaches the base dir and the other sessions mid-run."""
+    import time
+    base = _base_config(tmp_path)
+    _oauth(str(base / ".credentials.json"), 1000, "t0")
+    monkeypatch.setenv("CLAUDE_PRIVATE_CONFIG_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(ClaudeCodeLLM, "_LOGIN_SYNC_INTERVAL_S", 0.05)
+    a = ClaudeCodeLLM(backend="cli", private_config=True, base_config_dir=str(base))
+    b = ClaudeCodeLLM(backend="cli", private_config=True, base_config_dir=str(base))
+    a._enter_private_config()
+    b._enter_private_config()
+    try:
+        cred_a = os.path.join(a._private_dir, ".credentials.json")
+        cred_b = os.path.join(b._private_dir, ".credentials.json")
+        _oauth(cred_a, 2000, "ta")          # a refreshes: symlink -> real file
+        deadline = time.time() + 5
+        while time.time() < deadline and not os.path.islink(cred_a):
+            time.sleep(0.02)
+        assert os.path.islink(cred_a)        # re-linked to the base login
+        assert _token(base / ".credentials.json") == "ta"
+        assert _token(cred_b) == "ta"        # b sees a's refresh without finishing
+    finally:
+        a._exit_private_config()
+        b._exit_private_config()
+    assert a._login_sync_thread is None and b._login_sync_thread is None
+
+
+def test_private_config_does_not_write_back_older_login(tmp_path, monkeypatch):
+    """A session finishing late must not replace a newer login with its older one."""
+    base = _base_config(tmp_path)
+    _oauth(str(base / ".credentials.json"), 3000, "newest")
+    monkeypatch.setenv("CLAUDE_PRIVATE_CONFIG_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    llm = ClaudeCodeLLM(backend="cli", private_config=True, base_config_dir=str(base))
+    llm._enter_private_config()
+    llm._stop_login_sync()                    # simulate the refresh landing after the last sync
+    _oauth(os.path.join(llm._private_dir, ".credentials.json"), 2000, "older")
+    llm._exit_private_config()
+    assert _token(base / ".credentials.json") == "newest"
+
+
 def test_private_config_prompt_cleans_up_on_failure(tmp_path, monkeypatch):
     base = _base_config(tmp_path)
     monkeypatch.setenv("CLAUDE_PRIVATE_CONFIG_ROOT", str(tmp_path))
